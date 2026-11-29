@@ -411,10 +411,10 @@ describe('a node health gives up while the borrow probes it', () => {
         await pause(PROBE_IDLE + 100);
         const from = servers.map(s => s.order().length);
         // The new pooled connections of node 1 from here on, as its mysql2 pool counts them.
-        // Not the logins at the server: the checks of the first row, 200 ms apart with a timeout
-        // of 100 ms, each open a new connection and drop one that still logs in, which the
-        // server counts as pooled (#178). The passive row asks on the held connection, and is
-        // counted the same way
+        // Not the logins at the server: the checks of the first row after the first failed one,
+        // 200 ms apart with a timeout of 100 ms, each open a new connection, and drop it when
+        // its login outlasts the timeout, which the server counts as pooled (#178). The passive
+        // row asks on the held connection, and is counted the same way
         let opened = 0;
         cluster.pools[0]._pool.on('connection', () => opened++);
         servers[0].holdPings();
