@@ -688,8 +688,9 @@ away from the app. The rules of the check are in
   on the old one leaves the new one alone. A call that was asked again on
   the connection of a second `connect()` gets the function for that one.
 - **`dropCheckConnection()`** destroys the connection the node holds at
-  that moment, with its socket. No code of the package calls it. The
-  loopback suite does, to leave a node without a connection.
+  that moment, with its socket. No code of the package calls it. It is
+  kept on purpose, `@internal`, as a hook for the loopback suites, which
+  use it to leave a node without a connection (#97).
 - **`checkQuery(sql, keeps)`**, with its second argument, sends the query
   on a new connection, opened beside the one the node holds. Once the new
   one logged in the node holds it and logs out of the old one. For a new
@@ -1052,7 +1053,7 @@ the waiting requests reject with it as before.
 | `holdsCheckConnection` | getter returning `boolean` | [`holdsCheckConnection`](../../src/pool/Pool.ts) |
 | `holdsOpenCheckConnection` | getter returning `boolean`, `@internal`: only `PoolStatus` reads it | [`holdsOpenCheckConnection`](../../src/pool/Pool.ts) |
 | `checkQuery<T>(sql, keeps?, asked?)` | `(sql: string, keeps?: (error: any) => boolean, asked?: { drop?: () => void }) => Promise<T>` | [`checkQuery`](../../src/pool/Pool.ts) |
-| `dropCheckConnection()` | `() => void` | [`dropCheckConnection`](../../src/pool/Pool.ts) |
+| `dropCheckConnection()` | `() => void`, `@internal`: a hook for tests, no caller in the package | [`dropCheckConnection`](../../src/pool/Pool.ts) |
 
 Consumers normally talk to `GaleraCluster`, not to `Pool` directly;
 the cluster picks a healthy pool via its routing logic and then

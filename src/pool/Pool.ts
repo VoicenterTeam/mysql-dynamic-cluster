@@ -936,7 +936,9 @@ export class Pool {
     /**
      * Drop the check connection the node holds, so the next check opens a new one. A check
      * that gives up does not call this: it drops the connection it asked on, through the
-     * `asked` of checkQuery()
+     * `asked` of checkQuery(). No code of the package calls it. It is kept on purpose as a
+     * hook for tests, which use it to leave a node without its check connection (#97)
+     * @internal
      */
     public dropCheckConnection(): void {
         this._check?.drop();
