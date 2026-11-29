@@ -149,8 +149,10 @@ Synchronous. Steps:
    shut down the `PoolStatus` polling timer. A check that is still
    running after this changes nothing and reports nothing. The line
    after them stops the timers of
-   [the idle connections](#the-idle-connections-of-the-pool), and closes a
-   connection whose ping is still out.
+   [the idle connections](#the-idle-connections-of-the-pool). A
+   connection whose ping is still out gets 2 s for the logout of mysql2,
+   and is closed with its socket after them if it has not ended by then
+   (#102).
 3. Emit `'pool_disconnected'` with the pool id. A listener that throws is
    logged at `warn` since 4.1.1, and `disconnect()` does not throw.
 
@@ -159,9 +161,9 @@ once: no `end()`, no event and no log line (#172). Before, it called
 `end()` again on the mysql2 pool, which asks each connection it still
 lists to log out again. A connection that is closing already answers
 with "Can't add new command when connection is in closed state", and
-the callback logged that at `error`. This holds for
-`GaleraCluster.disconnect()` called twice too, which calls `disconnect()`
-of each pool. `connect()` clears the mark, so a `disconnect()` after it,
+the callback logged that at `error`. `GaleraCluster.disconnect()` called
+twice logged it too, through the `disconnect()` of each pool; since #180
+its second call reaches no pool. `connect()` clears the mark, so a `disconnect()` after it,
 also one during its check, closes as above. Each mysql2 pool is ended
 once: a `connect()` keeps the mysql2 pool the `disconnect()` before it
 ended until it makes its own, and a `disconnect()` while that `connect()`

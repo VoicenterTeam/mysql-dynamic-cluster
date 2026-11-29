@@ -73,6 +73,8 @@ export class GaleraCluster {
     // a new object at every disconnect(): a connect() called before it no longer changes the
     // cluster
     private _generation?: object;
+    // from a disconnect() until the next connect(): another disconnect() has nothing to close
+    private _disconnected = false;
 
     // the promise behind `ready`, and its resolver until a connect() call takes it
     private _ready: Promise<INodeReadyResult[]>;
@@ -182,6 +184,7 @@ export class GaleraCluster {
      * Connect all cluster pools what created from host information in config
      */
     public async connect(): Promise<void> {
+        this._disconnected = false;
         // the connection metrics of the pools are reported from here until disconnect()
         Metrics.registerPools(this._pools, this._context?.clusterName);
         // the first call resolves the promise `ready` already handed out, a later call a new one
@@ -408,9 +411,13 @@ export class GaleraCluster {
     }
 
     /**
-     * Disconnect all cluster pools
+     * Disconnect all cluster pools. A second call with no connect() in between does nothing:
+     * no pool is disconnected again, no Redis.disconnect() and no disconnected event, also for
+     * a disconnected listener that calls it (#180)
      */
     public async disconnect() {
+        if (this._disconnected) return;
+        this._disconnected = true;
         this._logger.debug("disconnecting all pools");
         this.connected = false;
         this._generation = {};

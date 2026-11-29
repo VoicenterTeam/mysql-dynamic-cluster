@@ -143,6 +143,9 @@ performs four actions in order:
    turn calls the underlying `mysql2` `pool.end`.
    It finishes by emitting the `disconnected` cluster event.
 
+A second `disconnect()` with no `connect()` in between does none of this
+(#180), and neither does a pool's own second `disconnect()` (#172).
+
 ## Singletons
 
 Since 4.2.0-rc.3 (#86) each `GaleraCluster` has two things of its own,

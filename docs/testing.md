@@ -52,7 +52,7 @@ tests/
     ready.test.ts                # cluster.ready: pass, fail, never rejects, one promise per connect(); connect() as before
     ready-unhandled.test.ts      # cluster.ready and firstReady leave no unhandled rejection, in a clean Node process
     first-ready.test.ts          # cluster.firstReady: first pass, none pass, never rejects, one promise per connect()
-    connect-edges.test.ts        # connect() (#61): a cluster without hosts, a pool that rejects with no Error or with a value that is not text, a second connect() without disconnect()
+    connect-edges.test.ts        # connect() (#61): a cluster without hosts, a pool that rejects with no Error or with a value that is not text, a second connect() without disconnect(), a second cluster.disconnect() (#180)
     check-error.test.ts          # checkError over fake pools: nodes(), the results of ready and firstReady
     check-error-loopback.test.ts # checkError with the real mysql2 on loopback: refused login, timeouts, reconnect
     health-check-refusal-loopback.test.ts # A healthCheck node whose login the real mysql2 sees refused on loopback: down at once, the next login after authRetryInterval, a refusal held back past the timeout
