@@ -43,7 +43,7 @@ tests/
     format-sql-metric.test.ts    # A value that throws while it is written into the text, or an object of values that throws while its placeholders are checked (#48): recorded once as a failed query, before Redis, the service name and the nodes
     query-retry.test.ts          # Which nodes one query() sends its statement to (#87), real mysql2 on loopback: an error reply, a timeout or a connection lost after the statement went out end the call; a refused connection, a failed USE, 1047 and a refused login
     query-retry-sent.test.ts     # sent on the outcome and the error of Pool.query(), and which errors let query() try the next node: 1047, retryNotReady, a hashing update that throws
-    query-signal.test.ts         # The signal option of query() (#89), real mysql2 on loopback: already aborted, not an AbortSignal, an abort while queued, during the USE, the reset, or right after the connection arrived
+    query-signal.test.ts         # The signal option of query() (#89), real mysql2 on loopback: already aborted, not an AbortSignal, an abort while queued, during the USE, the reset, or right after the connection arrived, and a signal without a reason (already aborted, while queued, during the statement)
     node-api.test.ts             # Node API over fake pools: getConnection, failWaiting, getPoolStats, nodes
     node-api-public.test.ts      # Node API through createPoolCluster, before connect()
     node-api-loopback.test.ts    # Node API with the real mysql2 against its server class on loopback, getConnection with a signal included

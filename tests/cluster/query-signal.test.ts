@@ -664,3 +664,86 @@ describe('an abort while the nodes are looked for', () => {
         expect(seen('logins', n1, n2)).toEqual(logins);
     });
 });
+
+// A signal without a reason, as on an old Node that has no signal.reason yet or with some
+// polyfills. The call rejects with an Error the package makes, with the name, the code and the
+// message of the AbortError of Node, at each of the moments a reason comes back as it is. As
+// with a reason, nothing of a node is written on it
+describe('a signal without a reason', () => {
+    // a signal of a small polyfill: abort() sets aborted and calls the listeners it holds
+    const oldSignal = (aborted = false): any => {
+        const listeners: (() => void)[] = [];
+        return {
+            aborted,
+            addEventListener: (_type: string, listener: () => void) => {
+                listeners.push(listener);
+            },
+            removeEventListener: (_type: string, listener: () => void) => {
+                if (listeners.includes(listener)) listeners.splice(listeners.indexOf(listener), 1);
+            },
+            abort() {
+                this.aborted = true;
+                [...listeners].forEach(listener => listener());
+            },
+            listeners
+        };
+    };
+    const expectAbortError = (error: any) => {
+        expect(error).toBeInstanceOf(Error);
+        const { name, code, message } = error;
+        expect({ name, code, message }).toEqual({
+            name: 'AbortError', code: 'ABORT_ERR', message: 'The operation was aborted'
+        });
+        const written = ['nodeId', 'sent', 'nodeErrors', 'errors']
+            .filter(key => Object.prototype.hasOwnProperty.call(error, key));
+        expect(written).toEqual([]);
+    };
+
+    it('already aborted: rejects with the AbortError of the package and asks no node',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            const logins = seen('logins', n1, n2);
+
+            expectAbortError((await call(cluster, { signal: oldSignal(true) })).error);
+
+            expect(seen('logins', n1, n2)).toEqual(logins);
+            expect(seen('statements', n1, n2)).toEqual([0, 0]);
+        });
+
+    it('aborted in the queue of a full pool: rejects with it, and the request leaves the queue',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            const taken = await cluster.getConnection();
+            expect(taken.nodeId).toBe(1);
+            const signal = oldSignal();
+            const pending = call(cluster, { signal });
+            await turns(() => stats(cluster, 1).pending === 1);
+            expect(stats(cluster, 1).pending).toBe(1);
+
+            signal.abort();
+
+            expectAbortError((await pending).error);
+            expect(stats(cluster, 1).pending).toBe(0);
+            expect(signal.listeners).toHaveLength(0);
+            expect(seen('statements', n1, n2)).toEqual([0, 0]);
+            taken.connection.release();
+        });
+
+    it('aborted during the statement: rejects with it, destroys the connection, tries no other '
+        + 'node', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.become('stays silent');
+        const signal = oldSignal();
+        const sent = n1.next('statements');
+        const pending = call(cluster, { signal });
+        await sent;
+        const closed = n1.next('closed');
+
+        signal.abort();
+
+        expectAbortError((await pending).error);
+        expect(seen('statements', n1, n2)).toEqual([1, 0]);
+        expect(signal.listeners).toHaveLength(0);
+        await expectDropped(cluster, n1, n2, closed);
+    });
+});
