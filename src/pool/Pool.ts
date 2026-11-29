@@ -80,6 +80,8 @@ export class Pool {
     // counts connect() and disconnect() calls: a connect() that comes back from asking the server
     // opens a pool only when no other call came in between
     private _connectAttempt = 0;
+    // from a disconnect() until the next connect(): another disconnect() has nothing to close
+    private _disconnected = false;
     // the login that asks the server for its version, while it runs
     private _probe?: IServerProbe;
     private readonly _reaper: IdleConnectionReaper;
@@ -177,6 +179,7 @@ export class Pool {
      * Create pool connection
      */
     public async connect(outcome: ICheckOutcome = {}) {
+        this._disconnected = false;
         const attempt = this._newAttempt(outcome);
         // flags of the settings are used as they are. Without them the server decides
         const flags = this._flags === undefined ? await this._flagsFromServer() : this._flags;
@@ -346,9 +349,13 @@ export class Pool {
     }
 
     /**
-     * Close pool connection
+     * Close pool connection. A second call with no connect() in between does nothing: mysql2
+     * ends its pool once, and an end() again asks the connections it is closing to log out
+     * again, which they answer with an error (#172)
      */
     public disconnect() {
+        if (this._disconnected) return;
+        this._disconnected = true;
         this._logger.debug("closing pool in host: " + this.host);
         // a connect() that still asks the server must not open a pool after this
         this._connectAttempt++;

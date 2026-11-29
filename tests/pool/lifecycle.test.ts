@@ -18,6 +18,7 @@ jest.mock('mysql2', () => ({
     }
 }));
 
+import mysql from 'mysql2';
 import { Pool } from '../../src/pool/Pool';
 import { PoolStatus } from '../../src/pool/PoolStatus';
 import { Settings } from '../../src/utils/Settings';
@@ -62,8 +63,10 @@ Events.on('pool_connected', () => {
 });
 Events.on('pool_disconnected', () => {
     events.push('disconnected');
+    onDisconnected();
     appBug('pool_disconnected');
 });
+let onDisconnected: () => void = () => undefined;
 let onCheckFailed: () => void = () => undefined;
 Events.on('pool_check_failed', () => onCheckFailed());
 
@@ -73,6 +76,7 @@ beforeEach(() => {
     events = [];
     throwOn = undefined;
     onCheckFailed = () => undefined;
+    onDisconnected = () => undefined;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -119,6 +123,64 @@ describe('a disconnect() during the check of a connect()', () => {
 
         expect(events).toEqual(['connected']);
         pool.disconnect();
+    });
+});
+
+// #172: a disconnect() with no connect() since the last one finds nothing to close
+describe('a second disconnect()', () => {
+    // the end() of each mysql2 pool the pool made, in order
+    const ends = () => (mysql.createPool as jest.Mock).mock.results
+        .map(({ value }) => (value.end as jest.Mock).mock.calls.length);
+    const lines = () => ['debug', 'info', 'warn', 'error']
+        .map(level => ((Logger as any)[level] as jest.Mock).mock.calls.length);
+
+    it('with no connect() in between does nothing: no end(), no event, no line', async () => {
+        const pool = makePool();
+        await pool.connect();
+        pool.disconnect();
+        const before = lines();
+
+        pool.disconnect();
+
+        expect([ends(), events, lines()]).toEqual([[1], ['connected', 'disconnected'], before]);
+        expect([pool.status.active, jest.getTimerCount()]).toEqual([false, 0]);
+    });
+
+    it('after a connect() closes again: the new mysql2 pool is ended', async () => {
+        const pool = makePool();
+        await pool.connect();
+        pool.disconnect();
+        pool.disconnect();
+        await pool.connect();
+
+        pool.disconnect();
+
+        expect(ends()).toEqual([1, 1]);
+        expect(events).toEqual(['connected', 'disconnected', 'connected', 'disconnected']);
+        expect([pool.status.active, jest.getTimerCount()]).toEqual([false, 0]);
+    });
+
+    it('before any connect(): the first one tells pool_disconnected, the second nothing', () => {
+        const pool = makePool();
+
+        pool.disconnect();
+        pool.disconnect();
+
+        expect([ends(), events]).toEqual([[], ['disconnected']]);
+    });
+
+    it('from a pool_disconnected listener does nothing', async () => {
+        const pool = makePool();
+        await pool.connect();
+        let inner = 0;
+        onDisconnected = () => {
+            inner++;
+            pool.disconnect();
+        };
+
+        pool.disconnect();
+
+        expect([ends(), events, inner]).toEqual([[1], ['connected', 'disconnected'], 1]);
     });
 });
 

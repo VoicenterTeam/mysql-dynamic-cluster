@@ -249,6 +249,71 @@ describe('a pool_disconnected listener that throws, on a cluster of two nodes', 
     });
 });
 
+// #172. mysql2 ends its pool once. A second end() asks each connection it still lists to log
+// out again, and one that is closing already answers with an error, which disconnect() logged
+// at error. A second disconnect() with no connect() in between does nothing
+describe('a second disconnect()', () => {
+    // the end() calls of the mysql2 pool, and a promise that settles when each one called back
+    const watchEnd = (pool: any) => {
+        const mysqlPool = pool._pool;
+        const end = mysqlPool.end.bind(mysqlPool);
+        const ended: Promise<void>[] = [];
+        jest.spyOn(mysqlPool, 'end').mockImplementation((...args: unknown[]) => {
+            const done = args[0] as (error?: Error) => void;
+            ended.push(new Promise<void>(resolve => end((error?: Error) => {
+                done(error);
+                resolve();
+            })));
+        });
+        return ended;
+    };
+
+    it('of a pool with an idle connection logs no error and ends the mysql2 pool once',
+        async () => {
+            jest.clearAllMocks();
+            const server = await listen();
+            const pool = makePool(server.port);
+            await pool.connect();
+            // the check of the legacy pool drew one connection, which is idle in the pool now
+            await until(() => pool.stats().idle === 1, () => pool.stats());
+            const ended = watchEnd(pool);
+            let disconnected = 0;
+            listeners.pool_disconnected = () => { disconnected++; };
+
+            pool.disconnect();
+            pool.disconnect();
+            await within(Promise.all(ended));
+
+            expect(Logger.error).not.toHaveBeenCalled();
+            expect([ended.length, disconnected, pool.status.active]).toEqual([1, 1, false]);
+        });
+
+    it('of a cluster: cluster.disconnect() twice logs no error line', async () => {
+        jest.clearAllMocks();
+        const server = await listen();
+        const cluster: any = createPoolCluster({
+            clusterName: 'test',
+            hosts: [{ host: '127.0.0.1', port: server.port, id: 1 }],
+            defaultPoolSettings: {
+                user: 'u', password: 'p', database: 'd', flags: [],
+                timerCheckRange: { start: 600000, end: 600000 }
+            },
+            useClusterHashing: false
+        } as any);
+        await cluster.connect();
+        const [pool] = cluster.pools;
+        await until(() => pool.stats().idle === 1, () => pool.stats());
+        const ended = watchEnd(pool);
+
+        await cluster.disconnect();
+        await cluster.disconnect();
+        await within(Promise.all(ended));
+
+        expect(Logger.error).not.toHaveBeenCalled();
+        expect(ended).toHaveLength(1);
+    });
+});
+
 describe('idle connections of the pool that the server closed', () => {
     // The age rule keeps minConnections, so before 4.1.1 the reaper kept every connection
     // mysql2 had taken out of its lists itself

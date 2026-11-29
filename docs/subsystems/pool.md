@@ -153,6 +153,16 @@ Synchronous. Steps:
 3. Emit `'pool_disconnected'` with the pool id. A listener that throws is
    logged at `warn` since 4.1.1, and `disconnect()` does not throw.
 
+A second `disconnect()` with no `connect()` since the last one returns at
+once: no `end()`, no event and no log line (#172). Before, it called
+`end()` again on the mysql2 pool, which asks each connection it still
+lists to log out again. A connection that is closing already answers
+with "Can't add new command when connection is in closed state", and
+the callback logged that at `error`. `connect()` clears the mark, so a
+`disconnect()` after it, also one during its check, closes as above.
+This holds for `GaleraCluster.disconnect()` called twice too, which
+calls `disconnect()` of each pool.
+
 `pool.end` is callback-style and not awaited; the method returns before
 the mysql2 pool has actually flushed in-flight connections. Callers
 that need a hard guarantee of shutdown should subscribe to
