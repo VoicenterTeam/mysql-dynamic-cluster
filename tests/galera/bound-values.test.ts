@@ -174,14 +174,25 @@ describeRig('cluster hashing on MySQL 8.0.42', () => {
     });
 
     it('creates its schema and registers the three nodes, with no error', async () => {
-        const rows = await cluster.query(
-            `SELECT node_id AS id, port FROM ${SCHEMA}.node ORDER BY node_id`
-        ) as RowDataPacket[];
-
         expect(log.error).not.toHaveBeenCalled();
         expect(cluster._clusterHashing.connected).toBe(true);
-        expect(rows.map(row => row.id)).toEqual([1, 2, 3]);
-        expect(rows.map(row => row.port)).toEqual(cluster.nodes().map((node: any) => node.port));
+        // The setup wrote the node rows on one node (#179). A plain read of the cluster may land
+        // on a node that has not applied them yet, so each node is read with wsrep_sync_wait
+        const env = readEnv();
+        for (const n of [1, 2, 3]) {
+            const root = await rootTo(env, n);
+            let rows: RowDataPacket[] = [];
+            await cleanUp(async () => {
+                await root.query('SET SESSION wsrep_sync_wait = 1');
+                [rows] = await root.query(
+                    `SELECT node_id AS id, port FROM ${SCHEMA}.node ORDER BY node_id`
+                ) as [RowDataPacket[], unknown];
+            }, () => root.end());
+
+            expect(rows.map(row => row.id)).toEqual([1, 2, 3]);
+            expect(rows.map(row => row.port))
+                .toEqual(cluster.nodes().map((node: any) => node.port));
+        }
     });
 
     it('pins a service to the node that ran its query', async () => {
