@@ -9,9 +9,10 @@ import Logger from '../../src/utils/Logger';
 
 // The signal query option of cluster.query(), against the real mysql2 and mysql2's own server
 // class on the loopback interface. An abort ends the call with the reason of the signal as it
-// is, at any of three moments: while the request waits for a connection, during the USE of
-// another database and during the statement. A connection the call holds then is destroyed,
-// never released. No other node gets the statement, and no listener stays on the signal
+// is, or with an AbortError the package makes for a signal without a reason, at any of three
+// moments: while the request waits for a connection, during the USE of another database and
+// during the statement. A connection the call holds then is destroyed, never released. No
+// other node gets the statement, and no listener stays on the signal
 const COM_CHANGE_USER = 0x11;
 const COM_RESET_CONNECTION = 0x1f;
 const LONG = 600000;
@@ -675,12 +676,12 @@ describe('a signal without a reason', () => {
         const listeners: (() => void)[] = [];
         return {
             aborted,
-            addEventListener: (_type: string, listener: () => void) => {
+            addEventListener: jest.fn((_type: string, listener: () => void) => {
                 listeners.push(listener);
-            },
-            removeEventListener: (_type: string, listener: () => void) => {
+            }),
+            removeEventListener: jest.fn((_type: string, listener: () => void) => {
                 if (listeners.includes(listener)) listeners.splice(listeners.indexOf(listener), 1);
-            },
+            }),
             abort() {
                 this.aborted = true;
                 [...listeners].forEach(listener => listener());
@@ -698,16 +699,20 @@ describe('a signal without a reason', () => {
             .filter(key => Object.prototype.hasOwnProperty.call(error, key));
         expect(written).toEqual([]);
     };
+    // an abort is no failure of a node: the cluster logs no error line for it
+    const errorLines = (cluster: any) => jest.spyOn(cluster._context.logger, 'error');
 
     it('already aborted: rejects with the AbortError of the package and asks no node',
         async () => {
             const { cluster, n1, n2 } = await twoNodes();
             const logins = seen('logins', n1, n2);
+            const signal = oldSignal(true);
 
-            expectAbortError((await call(cluster, { signal: oldSignal(true) })).error);
+            expectAbortError((await call(cluster, { signal })).error);
 
             expect(seen('logins', n1, n2)).toEqual(logins);
             expect(seen('statements', n1, n2)).toEqual([0, 0]);
+            expect(signal.addEventListener).not.toHaveBeenCalled();
         });
 
     it('aborted in the queue of a full pool: rejects with it, and the request leaves the queue',
@@ -716,6 +721,7 @@ describe('a signal without a reason', () => {
             const taken = await cluster.getConnection();
             expect(taken.nodeId).toBe(1);
             const signal = oldSignal();
+            const logged = errorLines(cluster);
             const pending = call(cluster, { signal });
             await turns(() => stats(cluster, 1).pending === 1);
             expect(stats(cluster, 1).pending).toBe(1);
@@ -726,7 +732,11 @@ describe('a signal without a reason', () => {
             expect(stats(cluster, 1).pending).toBe(0);
             expect(signal.listeners).toHaveLength(0);
             expect(seen('statements', n1, n2)).toEqual([0, 0]);
+            expect(logged).not.toHaveBeenCalled();
+            // the connection given back goes to the pool, not to the call that gave up
             taken.connection.release();
+            await turns(() => stats(cluster, 1).idle === 1);
+            expect(stats(cluster, 1)).toMatchObject({ used: 0, idle: 1, pending: 0 });
         });
 
     it('aborted during the statement: rejects with it, destroys the connection, tries no other '
@@ -734,6 +744,7 @@ describe('a signal without a reason', () => {
         const { cluster, n1, n2 } = await twoNodes();
         n1.become('stays silent');
         const signal = oldSignal();
+        const logged = errorLines(cluster);
         const sent = n1.next('statements');
         const pending = call(cluster, { signal });
         await sent;
@@ -744,6 +755,7 @@ describe('a signal without a reason', () => {
         expectAbortError((await pending).error);
         expect(seen('statements', n1, n2)).toEqual([1, 0]);
         expect(signal.listeners).toHaveLength(0);
+        expect(logged).not.toHaveBeenCalled();
         await expectDropped(cluster, n1, n2, closed);
     });
 });
