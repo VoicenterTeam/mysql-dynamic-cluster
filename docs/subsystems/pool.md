@@ -828,10 +828,10 @@ them. What an app has to set is in
 - **A `warn` line when the ping closes connections** (#102). The first
   connection a ping closes is also one `warn` line of the pool, and then at
   most one every 10 minutes, with the meta `pool`, `idlePing: 'closed'`,
-  `closed` (how many since the last such line) and `idleCheckInterval`. A
-  ping that keeps failing, as when `idleCheckInterval` is above the idle
-  timeout of the network path, so shows at the default level. The `debug`
-  line per connection stays.
+  `closed` (how many since the last such line) and `idleCheckInterval`.
+  This way a ping that keeps failing, as when `idleCheckInterval` is above
+  the idle timeout of the network path, shows at the default log level. The
+  `debug` line per connection stays.
 - **The app can draw a connection whose ping is out.** mysql2 runs the
   commands of a connection one after another, so what the app asks is sent
   after the answer to the ping. The reaper hears the `acquire` and lets go
