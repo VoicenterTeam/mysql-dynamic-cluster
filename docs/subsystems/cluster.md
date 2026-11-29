@@ -171,6 +171,14 @@ Tears the cluster down in this order:
 
 The method is `async` but does not await pool disconnects.
 
+A second `disconnect()` with no `connect()` since the last one returns at
+once (#180): it disconnects no pool, calls no `Redis.disconnect()`, logs
+nothing and emits no `'disconnected'`. Before, it ran every step again. A
+cluster with redis then logged `Redis disconnected` a second time. A
+`'disconnected'` listener that called `disconnect()` recursed until the
+stack overflowed. `connect()` clears the mark first, so a `disconnect()`
+after it, also one while it runs, tears the cluster down as above.
+
 ## `on(event, callback)`
 
 `on` in [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts).

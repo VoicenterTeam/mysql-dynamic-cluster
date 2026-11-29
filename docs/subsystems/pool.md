@@ -149,8 +149,9 @@ Synchronous. Steps:
    shut down the `PoolStatus` polling timer. A check that is still
    running after this changes nothing and reports nothing. The line
    after them stops the timers of
-   [the idle connections](#the-idle-connections-of-the-pool), and closes a
-   connection whose ping is still out.
+   [the idle connections](#the-idle-connections-of-the-pool). A
+   connection whose ping is still out gets 2 s for the logout of mysql2,
+   and is closed with its socket after them (#102).
 3. Emit `'pool_disconnected'` with the pool id. A listener that throws is
    logged at `warn` since 4.1.1, and `disconnect()` does not throw.
 
