@@ -1,14 +1,8 @@
 # Changelog
 
-## 4.2.1-rc.2 (2026-11-26)
+## 4.2.1 (2026-11-29)
 
-### Fixed
-
-- **A cluster that did not enable Redis leaves the shared Redis client alone** (#163).
-  - `disconnect()` closes the shared Redis client only when that cluster's own settings have `redis.enabled: true`. Before, closing any cluster, such as one made without Redis at run time, closed the cache client of another cluster in the same process, and logged "Redis disconnected".
-  - Two Redis-enabled clusters still share one client, and either one's `disconnect()` closes it.
-
-## 4.2.1-rc.1 (2026-11-26)
+The same code as 4.2.1-rc.2, which vc-dal tested on its unit and MySQL contract suites and a three-node Galera rig, and now requires on its release-3.0 branch.
 
 ### Added
 
@@ -19,6 +13,12 @@
   - The setting is per cluster, like the `clusterName` of #86: a later `createPoolCluster` does not change an earlier cluster.
   - With `false`, only the pool name and `clusterName` tell pools apart. Give each such cluster its own `clusterName`, and its hosts distinct ids or names that are not ids.
   - It is meant for clusters made from app data at run time, where the hosts and database names are tenant data and the number of series has no bound.
+
+### Fixed
+
+- **A cluster that did not enable Redis leaves the shared Redis client alone** (#163).
+  - `disconnect()` closes the shared Redis client only when that cluster's own settings have `redis.enabled: true`. Before, closing any cluster, such as one made without Redis at run time, closed the cache client of another cluster in the same process, and logged "Redis disconnected".
+  - Two Redis-enabled clusters still share one client, and either one's `disconnect()` closes it.
 
 ## 4.2.0 (2026-11-25)
 
