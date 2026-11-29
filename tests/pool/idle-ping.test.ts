@@ -53,16 +53,17 @@ const LIMIT = 5_000;
 // how long a connection gets to log out before it is closed, CLOSE_GRACE_MS of ServerFlags
 const GRACE = 2_000;
 
-// an idle connection as the reaper sees it. The test answers a ping by calling `answer`
+// an idle connection as the reaper sees it. The test answers a ping by calling `answer`. It
+// is an emitter, so it can tell its `end` as the connection of mysql2 does
 const makeConn = () => {
-    const connection = {
+    const connection = Object.assign(new EventEmitter(), {
         destroy: jest.fn(), stream: { destroy: jest.fn() },
         ping: jest.fn(),
         // answer the ping that was sent last, or the one of `index`
         answer: (error?: any, index = connection.ping.mock.calls.length - 1) => {
             connection.ping.mock.calls[index][0](error);
         }
-    };
+    });
     return connection;
 };
 const freeOf = (count: number) => ({ _freeConnections: { length: count } });
@@ -401,8 +402,7 @@ describe('IdleConnectionReaper with a ping: stop and start', () => {
     it('a connection that logged out within the 2 s after stop() is left alone', () => {
         const removed = jest.fn();
         const reaper = new IdleConnectionReaper(1, IDLE, INTERVAL, { timeout: LIMIT, removed });
-        // a connection that tells its end, as the one of mysql2 does
-        const conn = Object.assign(new EventEmitter(), makeConn());
+        const conn = makeConn();
         reaper.start(freeOf(1) as any);
         reaper.onRelease(conn);
         jest.advanceTimersByTime(INTERVAL);
@@ -799,7 +799,9 @@ describe('a node with a healthCheck block: a ping that fails', () => {
 
             expect(removals())
                 .toEqual([{ pool: 'node-a', idlePing: 'failed', code: 'ECONNRESET' }]);
-            expect(warnings()).toEqual([CLOSED(1)]);
+            // every warn line, not only the ones of the ping: there is no other
+            const warns = (Logger.warn as unknown as jest.Mock).mock.calls.map(([, meta]) => meta);
+            expect(warns).toEqual([CLOSED(1)]);
             expect((Logger.error as unknown as jest.Mock).mock.calls).toEqual([]);
         });
 
@@ -823,6 +825,22 @@ describe('a node with a healthCheck block: a ping that fails', () => {
 
             expect(removals()).toHaveLength(4);
             expect([within, warnings()]).toEqual([[CLOSED(1)], [CLOSED(1), CLOSED(3)]]);
+        });
+
+    it('a closed connection exactly 10 minutes after the last warn line warns again',
+        async () => {
+            await started();
+            const closeOne = () => {
+                const conn = idleIn();
+                jest.advanceTimersByTime(INTERVAL);
+                conn.answer(lost());
+            };
+            closeOne();
+            // the next close comes INTERVAL after this
+            jest.setSystemTime(Date.now() + WARN_EVERY - INTERVAL);
+            closeOne();
+
+            expect(warnings()).toEqual([CLOSED(1), CLOSED(1)]);
         });
 
     it('a node without the block warns of no ping', async () => {

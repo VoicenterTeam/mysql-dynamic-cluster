@@ -851,8 +851,12 @@ them. What an app has to set is in
   answered in that time lets the logout go out, and the server sees no
   aborted client. One that is not keeps the logout waiting, so the
   connection is closed with its socket after the 2 s. The timer keeps no
-  process alive (#102). Every other idle connection is logged out of as
-  before. The next `connect()` starts the timers again.
+  process alive, but the socket does until then: a process that waits
+  to exit after `disconnect()` waits up to 2 s for a ping that is never
+  answered. A connection the server resets or closes within the 2 s fails
+  its logout, and `disconnect()` logs that error, as it does for any
+  connection whose logout fails (#102). Every other idle connection is
+  logged out of as before. The next `connect()` starts the timers again.
 - **A connection mysql2 dropped by itself** while it was idle, as after
   the server closed it, is still known to the reaper. Its next ping fails
   before a byte is sent, and the reaper forgets it with the same `debug`
