@@ -142,8 +142,9 @@ Synchronous. Steps:
    version, socket included, so that `connect()` rejects, opens no pool
    and leaves nothing that keeps the process running. Log out of the
    [check connection](#the-check-connection) when the node holds one. Then call
-   `this._pool.end(callback)` when a mysql2 pool exists; the callback only
-   logs an error if one is reported.
+   `this._pool.end(callback)` when a mysql2 pool exists that no earlier
+   `disconnect()` ended; the callback only logs an error if one is
+   reported.
 2. Set `status.active = false` and call `status.stopTimerCheck()` to
    shut down the `PoolStatus` polling timer. A check that is still
    running after this changes nothing and reports nothing. The line
@@ -158,14 +159,14 @@ once: no `end()`, no event and no log line (#172). Before, it called
 `end()` again on the mysql2 pool, which asks each connection it still
 lists to log out again. A connection that is closing already answers
 with "Can't add new command when connection is in closed state", and
-the callback logged that at `error`. `connect()` clears the mark, so a
-`disconnect()` after it, also one during its check, closes as above.
-Each mysql2 pool is ended once: a `connect()` keeps the mysql2 pool the
-`disconnect()` before it ended until it makes its own, and a
-`disconnect()` while that `connect()` still asks the server for its
-version stops the `connect()` without ending that pool again.
-This holds for `GaleraCluster.disconnect()` called twice too, which
-calls `disconnect()` of each pool.
+the callback logged that at `error`. This holds for
+`GaleraCluster.disconnect()` called twice too, which calls `disconnect()`
+of each pool. `connect()` clears the mark, so a `disconnect()` after it,
+also one during its check, closes as above. Each mysql2 pool is ended
+once: a `connect()` keeps the mysql2 pool the `disconnect()` before it
+ended until it makes its own, and a `disconnect()` while that `connect()`
+still asks the server for its version stops the `connect()` without
+ending that pool again.
 
 `pool.end` is callback-style and not awaited; the method returns before
 the mysql2 pool has actually flushed in-flight connections. Callers
