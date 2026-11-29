@@ -419,9 +419,9 @@ describe('a healthCheck node whose server answers a query of the app with an err
 
 // Two nodes, each behind a proxy of its own, with ten connections per pool as the default
 // is. fall is 3 and the checks of the timer are ten minutes apart, so a node that goes down
-// here went down by passive health. `probeIdle` is the package default unless a test gives one
+// here went down by passive health. `pool` adds pool settings, such as those of FORGOTTEN
 const POOLED = 10;
-const behindProxies = async (block: object = BLOCK, probeIdle?: number) => {
+const behindProxies = async (block: object = BLOCK, pool: object = {}) => {
     const proxies: IProxy[] = [];
     for (let i = 0; i < 2; i++) proxies.push(await proxyTo((await listen('answers')).port));
     const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
@@ -432,7 +432,7 @@ const behindProxies = async (block: object = BLOCK, probeIdle?: number) => {
         }),
         defaultPoolSettings: {
             user: 'u', password: 'p', database: 'd', flags: [], healthCheck: block,
-            ...(probeIdle === undefined ? {} : { probeIdle })
+            ...pool
         },
         useClusterHashing: false,
         logger
@@ -483,18 +483,21 @@ const settled = (cluster: any, index: number) => {
         'the checks of node ' + index + ' to settle', waits);
 };
 
-// A statement meets a connection the path forgot only when that connection was idle no
-// longer than probeIdle. One idle longer answers a ping first, which meets the reset, and the
-// statement goes to a new connection and passes. With the default of 1 s, a host that took
-// more than 1 s from the release of the connections to a query of these tests made the
-// query pass where it was to meet the reset (#175). So they set probeIdle to ten minutes,
-// and the test of the ping sets it to the default and waits past it
-const FORGOTTEN = LONG;
+// Pool settings that leave a connection the path forgot in the pool for the next query, for
+// the tests that need a query to meet it (#175). Two timers would take it away first:
+// - A connection idle longer than probeIdle, 1 s by default, answers a ping before a
+//   statement goes to it. The ping meets the reset, and the statement goes to a new
+//   connection and passes. A host that took more than 1 s from the release of the
+//   connections to the query made the query pass where it was to meet the reset.
+// - The idle ping of the reaper, every idleCheckInterval, 10 s by default, closes them.
+// Both are ten minutes here. The test of the ping sets probeIdle to its default and waits
+// past it
+const FORGOTTEN = { probeIdle: LONG, idleCheckInterval: LONG };
 
 describe('two healthy nodes whose idle pooled connections the path forgot', () => {
     // six idle connections per pool, forgotten. Three queries at once take three of them
-    const stale = async (probeIdle: number = FORGOTTEN) => {
-        const rig = await behindProxies(BLOCK, probeIdle);
+    const stale = async (pool: object = FORGOTTEN) => {
+        const rig = await behindProxies(BLOCK, pool);
         await idle(rig.cluster, 6);
         rig.proxies.forEach(proxy => proxy.forget());
         return rig;
@@ -554,7 +557,7 @@ describe('two healthy nodes whose idle pooled connections the path forgot', () =
     // the query. Within probeIdle a statement still meets a forgotten connection, see above
     it('through cluster.query after a pause longer than probeIdle: every query is answered ' +
         'on its node, and no node goes down', async () => {
-        const { cluster, proxies, downs } = await stale(PROBE_IDLE);
+        const { cluster, proxies, downs } = await stale({ ...FORGOTTEN, probeIdle: PROBE_IDLE });
         const second = jest.spyOn(cluster.pools[1], 'query');
         const ask = () => cluster.query(APP_SQL, undefined, { timeout: 0 })
             .then(() => 'passed', () => 'rejected');

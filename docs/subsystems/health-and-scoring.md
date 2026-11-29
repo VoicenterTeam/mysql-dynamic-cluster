@@ -705,15 +705,15 @@ The same is in
 with the real mysql2 behind the same kind of proxy. Three queries at once
 per node are rejected with `ECONNRESET`, the check that starts opens a new
 connection for its own forgotten one and passes, and no node goes down.
-Those queries come within `probeIdle`: these rows set it to ten minutes, so
-a host that is slow to get from the release of the connections to the
-queries does not send them to a ping instead (#175). With `probeIdle` at
-its default of 1 s, after a pause longer than that every query through
-`cluster.query()` is answered on its node: the probes meet the six
-forgotten connections, and the check that passive health starts meets the
-forgotten check connection.
-The three forgotten connections that are left in a pool fail one query
-each, and the queries after those pass. A node behind a proxy that resets
+These rows set `probeIdle` and `idleCheckInterval` to ten minutes, so the
+forgotten connections are still in the pool, with no ping on them, however
+slow the host is to get from their release to the queries (#175). The three
+forgotten connections that are left in a pool then fail one query each,
+and the queries after those pass. One row sets `probeIdle` to its default
+of 1 s and pauses longer than that: every query through `cluster.query()`
+is then answered on its node, the probes meet the six forgotten
+connections, and the check that passive health starts meets the forgotten
+check connection. A node behind a proxy that resets
 every connection is down after one check.
 
 #### A quiet app behind a path with an idle timeout
