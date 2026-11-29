@@ -77,6 +77,10 @@ describe('hashing schema: backward compatible upgrade', () => {
         expect(q).toContain('DROP PROCEDURE IF EXISTS SP_NodeInsert;');
         expect(q).toContain('create procedure SP_NodeInsert(...) ...');
         expect(q.some(s => /DROP (SCHEMA|TABLE)|SP_RemoveNode/i.test(s))).toBe(false);
+        // the statements of the steps run in the hashing schema, on the pool of the run (#179)
+        const steps = (query.mock.calls as any[][])
+            .filter(([s]) => /^(ALTER|DROP|create )/.test(s));
+        expect(steps.map(call => call[2])).toEqual(Array(5).fill({ database: 'c_mdc' }));
         hashing.stop();
     });
 

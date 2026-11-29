@@ -62,8 +62,9 @@ Since 3.2.2 it:
   binary logging on);
 - recreates `SP_NodeInsert` if its `_Port` parameter is not unsigned.
 
-Since 4.0.0 the three `information_schema` checks go through
-`cluster.execute()`, with the schema name bound by the server.
+Since 4.0.0 the schema name of the three `information_schema` checks is
+bound by the server: through `cluster.execute()` until #179, on the pool
+of the setup run since.
 
 Each step is checked first, only widens or recreates with the same
 signature (so 3.2.1 instances keep working against the result), drops no
@@ -120,7 +121,11 @@ went through `cluster.query()` and `cluster.execute()`, to any node. Under
 load the `INSERT INTO metadata` then met a node that had no `metadata`
 table yet (`ER_NO_SUCH_TABLE`, 1146), the run failed and hashing stayed
 off. The checks of the timer after the run, and `updateNodeForService`,
-still go through the cluster. With no valid pool the version check logs
+still go through the cluster. The run stays on its pool when a pool turns
+valid or invalid during it, and a failure of that pool ends the run. Before,
+each statement went to the best valid pool of the moment. The run logs the
+name of its pool at `info`: the lines of a failed statement do not name it,
+where `cluster.query()` did. With no valid pool the version check logs
 "No valid node to create the hashing database on" and returns `false`,
 the drop throws the same error, and the run ends there with hashing off.
 

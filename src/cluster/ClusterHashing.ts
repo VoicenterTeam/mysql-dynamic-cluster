@@ -124,6 +124,8 @@ export class ClusterHashing {
         const pool = this._cluster.pools.find(candidate => candidate.status.isValid);
         if (!pool) throw new Error("No valid node to create the hashing database on");
         this._setupPool = pool;
+        // the lines of a failed statement of the run do not name the node: this one does
+        this._logger.info(`Cluster hashing sets up ${this._database} on pool ${pool.name}`);
         return pool;
     }
 
@@ -193,7 +195,8 @@ export class ClusterHashing {
             }
 
             this._logger.debug(`Creating database ${this._database} and procedures for hashing...`);
-            await this._setupQuery(`CREATE SCHEMA IF NOT EXISTS \`${this._database}\` COLLATE utf8_general_ci;`);
+            await this._setupQuery(
+                `CREATE SCHEMA IF NOT EXISTS \`${this._database}\` COLLATE utf8_general_ci;`);
 
             const sqls: string[] = [];
             sqls.push( ...this._readFilesInDir(join(__dirname, sqlLocations.tables)).fileContents );
@@ -317,7 +320,8 @@ export class ClusterHashing {
         for (const pool of this._cluster.pools) {
             try {
                 const values = [pool.id, pool.name, pool.host, pool.port];
-                await this._setupQuery('CALL SP_NodeInsert( ? , ? , ? , ? );', this._database, values);
+                await this._setupQuery(
+                    'CALL SP_NodeInsert( ? , ? , ? , ? );', this._database, values);
             } catch (e) {
                 this._logger.error(e.message);
             }

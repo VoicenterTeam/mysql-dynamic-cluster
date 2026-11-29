@@ -110,13 +110,39 @@ describe('a setup run of ClusterHashing.connect()', () => {
 
             await hashing.connect();
 
-            expect(sent(1).map(([verb]: any[]) => verb)).toEqual(
-                ['show', 'SELECT', 'SELECT', 'SELECT', 'SELECT', 'CALL', 'CALL', 'CALL', 'SELECT']);
+            // the version read and the upgrade checks run in the hashing schema
+            const inSchema = { database: 'c_x' };
+            expect(sent(1)).toEqual([
+                ['show', {}, {}],
+                ['SELECT', inSchema, {}],
+                ...Array(3).fill(['SELECT', { ...inSchema, execute: true }, { values: ['c_x'] }]),
+                ...[1, 2, 3].map(id => ['CALL', { ...inSchema, execute: true },
+                    { values: [id, 'node' + id, 'host' + id, 3306] }]),
+                ['SELECT', inSchema, undefined]
+            ]);
             expect(pools[1].multiStatementQuery).not.toHaveBeenCalled();
             expect(pools[2].query).not.toHaveBeenCalled();
             expect(hashing._cluster.query).not.toHaveBeenCalled();
             hashing.stop();
         });
+
+    // Hashing starts after the first pool that connected, and the pools before it in the
+    // settings turn valid during the run: it stays on the pool it chose
+    it('stays on its pool when an earlier pool turns valid during the run', async () => {
+        const { pools, hashing } = setup(false);
+        const answer = pools[1].query.getMockImplementation();
+        pools[1].query.mockImplementation(async (sql: string) => {
+            if (sql.startsWith('show databases')) pools[0].status.isValid = true;
+            return answer(sql);
+        });
+
+        await hashing.connect();
+
+        expect(pools[0].query).not.toHaveBeenCalled();
+        expect(pools[0].multiStatementQuery).not.toHaveBeenCalled();
+        expect(pools[1].multiStatementQuery).toHaveBeenCalledTimes(3);
+        hashing.stop();
+    });
 
     it('the checks of the timer after it go through the cluster again', async () => {
         const { pools, hashing } = setup(false);
