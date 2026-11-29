@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.3.0-rc.1 (2026-11-29)
+
+### Added
+
+- **`nodeErrors` on the error of `query()`** (#106). It lists the nodes tried before the last one, always as `{ nodeId, error }[]`, in the order tried. `errors` still gets the same list unless the error has an `errors` of its own, such as the one of an `AggregateError`, which it keeps. `IQueryError` and `INodeError` are exported.
+
+### Changed
+
+- **`db.response.status_code` only for an `errno` above 0, the error number of the server** (#106). A socket `errno` such as `-111` (refused) or `-104` (reset) gives none now; `error.type` still carries `ECONNREFUSED` and the like. This holds on the operation, query and health-check metrics.
+
+### Fixed
+
+- **An error keeps an `errors` of its own, of any shape** (#106). An error handed to `failWaiting()` keeps an `errors` of its own of any shape, `null` included. Before, `query()` set its list of nodes over one that was no array.
+
 ## 4.2.1 (2026-11-29)
 
 The same code as 4.2.1-rc.2, which vc-dal tested on its unit and MySQL contract suites and a three-node Galera rig, and now requires on its release-3.0 branch.
