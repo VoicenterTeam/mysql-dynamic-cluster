@@ -1,6 +1,8 @@
 # Changelog
 
-## 4.3.0-rc.1 (2026-11-29)
+## 4.3.0 (2026-11-29)
+
+The same code as 4.3.0-rc.1, which vc-dal tested on its unit and MySQL contract suites and a three-node Galera rig. vc-dal 3.0.1 reads `nodeErrors`.
 
 ### Added
 
