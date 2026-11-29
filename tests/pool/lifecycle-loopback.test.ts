@@ -300,17 +300,54 @@ describe('a second disconnect()', () => {
             },
             useClusterHashing: false
         } as any);
-        await cluster.connect();
-        const [pool] = cluster.pools;
+        try {
+            await cluster.connect();
+            const [pool] = cluster.pools;
+            await until(() => pool.stats().idle === 1, () => pool.stats());
+            const ended = watchEnd(pool);
+
+            await cluster.disconnect();
+            await cluster.disconnect();
+            await within(Promise.all(ended));
+
+            expect(Logger.error).not.toHaveBeenCalled();
+            expect(ended).toHaveLength(1);
+        } finally {
+            cluster.pools.forEach((pool: any) => pool.disconnect());
+        }
+    });
+
+    // Without flags in the settings, connect() first asks the server for its version, and
+    // keeps the mysql2 pool the disconnect() before it ended until it makes its own. A
+    // disconnect() in that step stops the connect(), and does not end that pool again
+    it('during the server-version step of a connect() after a disconnect() stops that ' +
+        'connect(), and ends the mysql2 pool of before no second time', async () => {
+        jest.clearAllMocks();
+        const server = await listen();
+        const settings = Settings.mixSettings({
+            clusterName: 'test',
+            hosts: [{ host: '127.0.0.1', port: server.port }],
+            defaultPoolSettings: {
+                user: 'u', password: 'p', database: 'd',
+                timerCheckRange: { start: 600000, end: 600000 }
+            }
+        } as any);
+        const pool: any = new Pool({ id: 1, ...settings.hosts[0] }, 'test');
+        pools.push(pool);
+        await pool.connect();
         await until(() => pool.stats().idle === 1, () => pool.stats());
+        const first = pool._pool;
         const ended = watchEnd(pool);
 
-        await cluster.disconnect();
-        await cluster.disconnect();
+        pool.disconnect();
+        const again = pool.connect().then(() => 'resolved', (e: Error) => e.message);
+        pool.disconnect();
         await within(Promise.all(ended));
 
+        expect(await within(again)).toBe(
+            'pool in host 127.0.0.1 was closed or connected again while connecting');
         expect(Logger.error).not.toHaveBeenCalled();
-        expect(ended).toHaveLength(1);
+        expect([ended.length, pool._pool === first, pool.status.active]).toEqual([1, true, false]);
     });
 });
 

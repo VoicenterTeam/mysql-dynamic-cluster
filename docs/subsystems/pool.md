@@ -160,6 +160,10 @@ lists to log out again. A connection that is closing already answers
 with "Can't add new command when connection is in closed state", and
 the callback logged that at `error`. `connect()` clears the mark, so a
 `disconnect()` after it, also one during its check, closes as above.
+Each mysql2 pool is ended once: a `connect()` keeps the mysql2 pool the
+`disconnect()` before it ended until it makes its own, and a
+`disconnect()` while that `connect()` still asks the server for its
+version stops the `connect()` without ending that pool again.
 This holds for `GaleraCluster.disconnect()` called twice too, which
 calls `disconnect()` of each pool.
 

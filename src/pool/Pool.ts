@@ -82,6 +82,10 @@ export class Pool {
     private _connectAttempt = 0;
     // from a disconnect() until the next connect(): another disconnect() has nothing to close
     private _disconnected = false;
+    // The mysql2 pool a disconnect() ended. A connect() keeps it until it makes its own, so a
+    // disconnect() while that connect() still asks the server for its version must not end
+    // it again (#172)
+    private _ended?: mysql.Pool;
     // the login that asks the server for its version, while it runs
     private _probe?: IServerProbe;
     private readonly _reaper: IdleConnectionReaper;
@@ -363,11 +367,14 @@ export class Pool {
         this._probe = undefined;
         this._check?.close();
         this._check = undefined;
-        this._pool?.end((error) => {
-            if (error) {
-                this._logger.error(error.message);
-            }
-        });
+        if (this._pool && this._pool !== this._ended) {
+            this._ended = this._pool;
+            this._pool.end((error) => {
+                if (error) {
+                    this._logger.error(error.message);
+                }
+            });
+        }
         this.status.active = false;
         this.status.stopTimerCheck();
         this._reaper.stop();
