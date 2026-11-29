@@ -774,7 +774,10 @@ it on and counts it as use.
 - **A failed ping is no failed check.** It takes no node down, counts
   toward neither `fall` nor passive health, sets no `checkError` and emits
   no `pool_check_failed`. It is one `debug` line with `pool`,
-  `idlePing: 'failed'` and the `code` of the error.
+  `idlePing: 'failed'` and the `code` of the error. The first connection
+  a ping closes is also a `warn` line of the pool, and then at most one
+  every 10 minutes with the count since, see
+  [pool.md](pool.md#the-idle-connections-of-the-pool) (#102).
 - **A ping is no query of the app.** It emits no `acquire` and no
   `release` and is no record of a metric. Its connection counts as `idle`
   while the ping is out, and the app can draw it then: mysql2 sends what

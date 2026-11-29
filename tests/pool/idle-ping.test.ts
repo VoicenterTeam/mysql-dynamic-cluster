@@ -36,6 +36,7 @@ jest.mock('mysql2', () => ({
 }));
 
 import mysql from 'mysql2';
+import { EventEmitter } from 'events';
 import { IdleConnectionReaper } from '../../src/pool/IdleConnectionReaper';
 import { Pool } from '../../src/pool/Pool';
 import { Settings } from '../../src/utils/Settings';
@@ -49,6 +50,8 @@ import Metrics from '../../src/metrics/Metrics';
 const INTERVAL = 10_000;
 const IDLE = 30_000;
 const LIMIT = 5_000;
+// how long a connection gets to log out before it is closed, CLOSE_GRACE_MS of ServerFlags
+const GRACE = 2_000;
 
 // an idle connection as the reaper sees it. The test answers a ping by calling `answer`
 const makeConn = () => {
@@ -363,20 +366,28 @@ describe('IdleConnectionReaper with a ping: stop and start', () => {
         expect([pings(conns), jest.getTimerCount()]).toEqual([[0], 0]);
     });
 
-    // mysql2 queues the logout of disconnect() behind the ping, and would wait for an
-    // answer that may never come
-    it('stop() while a ping is out closes that connection and its socket, and no other', () => {
+    // mysql2 queues the logout of disconnect() behind the ping. The connection gets 2 s for
+    // it, as a logout elsewhere does, and is closed after that: the ping may never be
+    // answered (#102)
+    it('stop() while a ping is out gives that connection 2 s to log out, then closes it and ' +
+        'its socket, and no other', () => {
         const { reaper, conns, removed } = pinging(2);
         jest.advanceTimersByTime(INTERVAL);
         conns[0].answer();
 
         reaper.stop();
+        const atStop = destroys(conns);
+        jest.advanceTimersByTime(GRACE - 1);
+        const before = destroys(conns);
+        jest.advanceTimersByTime(1);
 
-        expect([destroys(conns), conns[1].stream.destroy.mock.calls.length]).toEqual([[0, 1], 1]);
+        expect([atStop, before, destroys(conns)]).toEqual([[0, 0], [0, 0], [0, 1]]);
+        expect(conns[1].stream.destroy.mock.calls.length).toBe(1);
         expect(removed).not.toHaveBeenCalled();
     });
 
-    it('stop() while a ping is out leaves no timer, and closes nothing more at the limit', () => {
+    it('stop() while a ping is out leaves only the timer of the logout, and closes nothing ' +
+        'more at the limit', () => {
         const { reaper, conns, removed } = pinging(1);
         jest.advanceTimersByTime(INTERVAL);
 
@@ -384,25 +395,63 @@ describe('IdleConnectionReaper with a ping: stop and start', () => {
         const timers = jest.getTimerCount();
         jest.advanceTimersByTime(LIMIT);
 
-        expect([timers, destroys(conns), removed.mock.calls]).toEqual([0, [1], []]);
+        expect([timers, destroys(conns), removed.mock.calls]).toEqual([1, [1], []]);
     });
 
-    it('a ping that fails after stop() closes nothing more and reports nothing', () => {
+    it('a connection that logged out within the 2 s after stop() is left alone', () => {
+        const removed = jest.fn();
+        const reaper = new IdleConnectionReaper(1, IDLE, INTERVAL, { timeout: LIMIT, removed });
+        // a connection that tells its end, as the one of mysql2 does
+        const conn = Object.assign(new EventEmitter(), makeConn());
+        reaper.start(freeOf(1) as any);
+        reaper.onRelease(conn);
+        jest.advanceTimersByTime(INTERVAL);
+
+        reaper.stop();
+        jest.advanceTimersByTime(GRACE / 2);
+        conn.emit('end');
+        jest.advanceTimersByTime(GRACE);
+
+        expect([destroys([conn]), conn.stream.destroy.mock.calls.length, jest.getTimerCount()])
+            .toEqual([[0], 0, 0]);
+    });
+
+    it('the 2 s of the logout keep no process alive', () => {
+        const { reaper } = pinging(1);
+        jest.advanceTimersByTime(INTERVAL);
+        // a real timer: hasRef() is the answer of Node
+        jest.useRealTimers();
+        const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+
+        reaper.stop();
+        const timers = setTimeoutSpy.mock.results.map(result => result.value as NodeJS.Timeout);
+        timers.forEach(timer => clearTimeout(timer));
+        setTimeoutSpy.mockRestore();
+
+        expect(timers.map(timer => timer.hasRef())).toEqual([false]);
+    });
+
+    it('a ping that fails after stop() closes nothing itself and reports nothing: the 2 s of ' +
+        'the logout close it once', () => {
         const { reaper, conns, removed } = pinging(1);
         jest.advanceTimersByTime(INTERVAL);
         reaper.stop();
 
         conns[0].answer(lost());
+        const atAnswer = destroys(conns);
+        jest.advanceTimersByTime(GRACE);
 
-        expect([destroys(conns), removed.mock.calls]).toEqual([[1], []]);
+        expect([atAnswer, destroys(conns), removed.mock.calls]).toEqual([[0], [1], []]);
     });
 
-    it('a destroy that throws at stop() is not thrown on, and the next is still closed', () => {
+    it('a destroy that throws when the 2 s of the logout end is not thrown on, and the next ' +
+        'is still closed', () => {
         const { reaper, conns } = pinging(2);
         conns[0].destroy.mockImplementation(() => { throw new Error('gone already'); });
         jest.advanceTimersByTime(INTERVAL);
 
         expect(() => reaper.stop()).not.toThrow();
+        expect(() => jest.advanceTimersByTime(GRACE)).not.toThrow();
 
         expect([destroys(conns), jest.getTimerCount()]).toEqual([[1, 1], 0]);
     });
@@ -667,6 +716,14 @@ const started = async (settings?: object) => {
 // The debug lines about a ping that took a connection out: their fields, never their
 // wording. `idlePing` is the field only these lines have
 const removals = () => debug.mock.calls.map(([, meta]) => meta).filter(meta => meta?.idlePing);
+// the warn lines about connections the ping closed, by their fields
+const warnings = () => (Logger.warn as unknown as jest.Mock).mock.calls
+    .map(([, meta]) => meta).filter(meta => meta?.idlePing);
+const CLOSED = (closed: number) => ({
+    pool: 'node-a', idlePing: 'closed', closed, idleCheckInterval: INTERVAL
+});
+// at most one warn line per pool in this time
+const WARN_EVERY = 10 * 60_000;
 
 describe('a node with a healthCheck block: its idle pooled connections are pinged', () => {
     it('one ping per idle connection every idleCheckInterval', async () => {
@@ -731,16 +788,50 @@ describe('a node with a healthCheck block: a ping that fails', () => {
         expect([destroys([conn]), pool.stats()]).toEqual([[1], { used: 0, idle: 0, pending: 0 }]);
     });
 
-    it('is one debug line with the pool and the code, and no other level', async () => {
-        await started();
-        const conn = idleIn();
-        jest.advanceTimersByTime(INTERVAL);
+    it('is one debug line with the pool and the code, and the first of the pool also one warn',
+        async () => {
+            await started();
+            const conn = idleIn();
+            jest.advanceTimersByTime(INTERVAL);
 
-        conn.answer(lost());
-        jest.advanceTimersByTime(INTERVAL);
+            conn.answer(lost());
+            jest.advanceTimersByTime(INTERVAL);
 
-        expect(removals()).toEqual([{ pool: 'node-a', idlePing: 'failed', code: 'ECONNRESET' }]);
-        expect(louder.map(mock => mock.mock.calls)).toEqual([[], []]);
+            expect(removals())
+                .toEqual([{ pool: 'node-a', idlePing: 'failed', code: 'ECONNRESET' }]);
+            expect(warnings()).toEqual([CLOSED(1)]);
+            expect((Logger.error as unknown as jest.Mock).mock.calls).toEqual([]);
+        });
+
+    // A ping that keeps failing, as when idleCheckInterval is above the idle timeout of the
+    // path, shows at the default level, but at most once per 10 minutes (#102)
+    it('more closed connections within 10 minutes are debug lines only, and the first one ' +
+        'after that warns with the count since', async () => {
+            await started();
+            const closeOne = () => {
+                const conn = idleIn();
+                jest.advanceTimersByTime(INTERVAL);
+                conn.answer(lost());
+            };
+            closeOne();
+            closeOne();
+            jest.setSystemTime(Date.now() + WARN_EVERY - 2 * INTERVAL - 1);
+            closeOne();
+            const within = warnings();
+            jest.setSystemTime(Date.now() + 1);
+            closeOne();
+
+            expect(removals()).toHaveLength(4);
+            expect([within, warnings()]).toEqual([[CLOSED(1)], [CLOSED(1), CLOSED(3)]]);
+        });
+
+    it('a node without the block warns of no ping', async () => {
+        await started(WITHOUT_BLOCK);
+        idleIn();
+
+        jest.advanceTimersByTime(5 * INTERVAL);
+
+        expect(warnings()).toEqual([]);
     });
 
     it('a ping with no answer is logged with the code of a timeout', async () => {
@@ -822,19 +913,19 @@ describe('the ping and the life of a pool', () => {
         expect(pings([conn])).toEqual([0]);
     });
 
-    it('disconnect() while a ping is out closes that connection, and logs nothing about ' +
-        'a ping', async () => {
+    it('disconnect() while a ping is out gives that connection 2 s for the logout of mysql2, ' +
+        'then closes it, and logs nothing about a ping', async () => {
         const pool = await connected();
         const conn = idleIn();
         jest.advanceTimersByTime(INTERVAL);
         debug.mockClear();
 
         pool.disconnect();
-        const closed = destroys([conn]);
-        jest.advanceTimersByTime(CHECK_TIMEOUT);
+        const atDisconnect = destroys([conn]);
+        jest.advanceTimersByTime(GRACE);
         conn.answer(lost());
 
-        expect([closed, destroys([conn]), removals()]).toEqual([[1], [1], []]);
+        expect([atDisconnect, destroys([conn]), removals()]).toEqual([[0], [1], []]);
     });
 
     it('disconnect() leaves an idle connection with no ping out to the logout of mysql2',

@@ -825,6 +825,13 @@ them. What an app has to set is in
   `ECONNRESET` after a reset, `PROTOCOL_SEQUENCE_TIMEOUT` for a ping with
   no answer in time. A failed ping moves no node, sets no `checkError` and
   emits no `pool_check_failed`.
+- **A `warn` line when the ping closes connections** (#102). The first
+  connection a ping closes is also one `warn` line of the pool, and then at
+  most one every 10 minutes, with the meta `pool`, `idlePing: 'closed'`,
+  `closed` (how many since the last such line) and `idleCheckInterval`. A
+  ping that keeps failing, as when `idleCheckInterval` is above the idle
+  timeout of the network path, so shows at the default level. The `debug`
+  line per connection stays.
 - **The app can draw a connection whose ping is out.** mysql2 runs the
   commands of a connection one after another, so what the app asks is sent
   after the answer to the ping. The reaper hears the `acquire` and lets go
@@ -837,11 +844,15 @@ them. What an app has to set is in
   longer than `idleCheckInterval`.
 - **A connection in use gets no ping.** Neither does the check connection.
 - **`disconnect()` ends it.** No ping is sent after it. A ping that is out
-  decides nothing any more and leaves no timer. Its connection is closed
-  with the socket, without a logout: mysql2 queues the logout of
-  `disconnect()` behind the ping, and a ping that never gets its answer
-  would keep the connection open. Every other idle connection is logged
-  out of as before. The next `connect()` starts the timers again.
+  decides nothing any more and its timer goes. mysql2 queues the logout of
+  `disconnect()` behind the ping, so its connection gets 2 s for it, as a
+  logout elsewhere in the package does (`dropAfterGrace()` in
+  [src/pool/ServerFlags.ts](../../src/pool/ServerFlags.ts)). A ping that is
+  answered in that time lets the logout go out, and the server sees no
+  aborted client. One that is not keeps the logout waiting, so the
+  connection is closed with its socket after the 2 s. The timer keeps no
+  process alive (#102). Every other idle connection is logged out of as
+  before. The next `connect()` starts the timers again.
 - **A connection mysql2 dropped by itself** while it was idle, as after
   the server closed it, is still known to the reaper. Its next ping fails
   before a byte is sent, and the reaper forgets it with the same `debug`

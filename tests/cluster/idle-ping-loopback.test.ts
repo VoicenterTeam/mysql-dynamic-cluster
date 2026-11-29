@@ -574,6 +574,22 @@ describe('the ping and the life of a cluster', () => {
         expect(removals()).toEqual([]);
     });
 
+    // mysql2 queues the logout behind the ping. A ping answered within 2 s lets it go out:
+    // the server sees a logout, not a socket that closes under it (#102)
+    it('disconnect() while a ping is out that is answered within 2 s: the pooled connection ' +
+        'logs out after the answer', async () => {
+        const { cluster, server } = await quiet();
+        await heldPing(server);
+
+        cluster.disconnect();
+        await pause(200);
+        server.answerPings();
+        await until(() => server.open() === 0, 'no connection after a disconnect', server.open);
+
+        // the check connection and the pooled one
+        expect(server.quits()).toBe(2);
+    });
+
     it('disconnect() with no ping out logs out of the pooled connection, as before',
         async () => {
             const { cluster, server } = await quiet({ ...BLOCK, idleCheckInterval: LONG });

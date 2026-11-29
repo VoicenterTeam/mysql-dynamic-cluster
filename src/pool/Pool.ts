@@ -26,6 +26,9 @@ import { Borrow } from './Borrow';
 import { abortReason, isBroken, timeoutError, whenAborted } from '../utils/Abort';
 import { LONGEST_TIMER } from '../configs/schema';
 
+// At most one warn line per pool in this time about the idle connections its ping closed
+const PING_WARN_EVERY_MS = 10 * 60_000;
+
 // What the cluster and the health check hand Pool.query() beside the options of the app. In
 // no type of the package's public interface
 export interface IPoolCall {
@@ -80,6 +83,9 @@ export class Pool {
     // the login that asks the server for its version, while it runs
     private _probe?: IServerProbe;
     private readonly _reaper: IdleConnectionReaper;
+    // the idle connections the ping closed since its last warn line, and when that was
+    private _pingClosed = 0;
+    private _pingWarnedAt?: number;
     // Whether the health check of this node asks on a connection of its own: a node with
     // a healthCheck block. The legacy check asks through the pool
     private readonly _checksApart: boolean;
@@ -148,7 +154,8 @@ export class Pool {
         this._reaper = new IdleConnectionReaper(
             settings.minConnections,
             settings.idleTimeout,
-            settings.idleCheckInterval, this._idlePing(settings.healthCheck as IHealthCheck)
+            settings.idleCheckInterval,
+            this._idlePing(settings.healthCheck as IHealthCheck, settings.idleCheckInterval)
         );
 
         this._checksApart = !!settings.healthCheck;
@@ -963,19 +970,40 @@ export class Pool {
      * pooled connection while the app is quiet. A node without the block has no ping. Its
      * check draws from the pool.
      * A ping gets the timeout of the block. One that fails takes its connection out of the
-     * pool and is one debug line. It is no check: it moves no node and counts toward nothing
+     * pool and is one debug line. It is no check: it moves no node and counts toward nothing.
+     * The first such connection is also a warn line, and then at most one per
+     * PING_WARN_EVERY_MS with the count since (#102): a ping that keeps failing, as when
+     * idleCheckInterval is above the idle timeout of the network path, shows at the default
+     * level
      * @param block the healthCheck block of the node, with every key, or nothing
+     * @param idleCheckInterval the pace of the ping, for the warn line
      * @private
      */
-    private _idlePing(block?: IHealthCheck): IIdlePing | undefined {
+    private _idlePing(block?: IHealthCheck, idleCheckInterval?: number): IIdlePing | undefined {
         if (!block) return undefined;
         return {
             timeout: block.timeout,
-            // the code names the cause. A connection mysql2 dropped before has none
-            removed: error => this._logger.debug(
-                "Pool " + this.name + ": an idle connection failed its ping and was closed",
-                { pool: this.name, idlePing: 'failed', code: error?.code }
-            )
+            removed: error => {
+                // the code names the cause. A connection mysql2 dropped before has none
+                this._logger.debug(
+                    "Pool " + this.name + ": an idle connection failed its ping and was closed",
+                    { pool: this.name, idlePing: 'failed', code: error?.code }
+                );
+                this._pingClosed++;
+                const now = Date.now();
+                const warnedAt = this._pingWarnedAt;
+                if (warnedAt !== undefined && now - warnedAt < PING_WARN_EVERY_MS) return;
+                const closed = this._pingClosed;
+                this._pingClosed = 0;
+                this._pingWarnedAt = now;
+                this._logger.warn("Pool " + this.name + ": the idle ping closed " + closed +
+                    (closed === 1 ? " connection that failed it" : " connections that failed it") +
+                    (warnedAt === undefined ? "" : " since the last such line") + ". When it " +
+                    "keeps doing so, idleCheckInterval (" + idleCheckInterval + " ms) may be " +
+                    "above the idle timeout of the network path. At most one such line per " +
+                    (PING_WARN_EVERY_MS / 60_000) + " minutes",
+                    { pool: this.name, idlePing: 'closed', closed, idleCheckInterval });
+            }
         };
     }
 }

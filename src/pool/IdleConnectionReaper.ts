@@ -1,4 +1,4 @@
-import { drop } from './ServerFlags';
+import { drop, dropAfterGrace } from './ServerFlags';
 import { timeoutError } from '../utils/Abort';
 
 // The ping of the idle connections. Only a node with a healthCheck block has one
@@ -96,6 +96,10 @@ export class IdleConnectionReaper {
         return Math.min(this._idleCheckInterval, TIMER_MAX);
     }
 
+    /**
+     * Stop the timers and forget every connection. Called by Pool.disconnect() after it
+     * asked mysql2 to log out of every connection of the pool
+     */
     stop(): void {
         if (this._timer !== null) {
             clearInterval(this._timer);
@@ -106,15 +110,17 @@ export class IdleConnectionReaper {
             this._pingTimer = null;
         }
         this._idleConnections.clear();
-        // A ping that is still out decides nothing any more, and leaves no timer. Its
-        // connection is closed with the socket: mysql2 queued the logout of disconnect()
-        // behind the ping, and would wait there for an answer that may never come
+        // A ping that is still out decides nothing any more, and its timer goes. mysql2
+        // queued the logout of disconnect() behind the ping. The connection gets the time a
+        // logout gets elsewhere, so a ping that is answered lets the logout go out and the
+        // server sees no aborted client. A ping that is never answered would hold the
+        // logout for good, so the connection is closed with its socket after that (#102)
         const out = [...this._pings];
         this._pings.clear();
         for (const [connection, { timer }] of out) {
             clearTimeout(timer);
             try {
-                drop(connection);
+                dropAfterGrace(connection);
             } catch {
                 // ignore errors from already-dead connections
             }

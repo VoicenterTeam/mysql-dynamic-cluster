@@ -101,7 +101,22 @@ export function drop(connection: any, error?: Error): void {
  */
 export function logOut(connection: any): void {
     connection.end();
-    const timer = setTimeout(() => drop(connection), CLOSE_GRACE_MS);
+    dropAfterGrace(connection);
+}
+
+/**
+ * Give a connection whose logout is on its way CLOSE_GRACE_MS to end, then drop it with its
+ * socket. The timer keeps no process alive, and a connection that ended stops it. What the
+ * drop throws, as for a connection that is gone already, is not thrown out of the timer
+ */
+export function dropAfterGrace(connection: any): void {
+    const timer = setTimeout(() => {
+        try {
+            drop(connection);
+        } catch {
+            // nothing to close any more
+        }
+    }, CLOSE_GRACE_MS);
     timer.unref();
     connection.once('end', () => clearTimeout(timer));
 }
