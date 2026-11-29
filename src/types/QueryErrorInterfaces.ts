@@ -12,11 +12,10 @@ export interface INodeError {
  * of the signal instead, as it is, and none of these are written on it. A signal without a
  * reason, as on an old Node that has no signal.reason yet or with some polyfills, rejects with
  * an Error the package makes: the name AbortError and the code ABORT_ERR, as the AbortError of
- * Node has. An error the app handed
- * failWaiting() is one object that many queries share. Its `nodeId` and `sent` are the same
- * for all of them. Its lists are those of the query that rejected with it last, and the
- * queries of one call reject at about the same time, so a catch can already see the lists of
- * another query
+ * Node has. An error the app handed failWaiting() is one object that many queries share. Its
+ * `nodeId` and `sent` are the same for all of them. Its lists are those of the query that
+ * rejected with it last, and the queries of one call reject at about the same time, so a catch
+ * can already see the lists of another query
  */
 export interface IQueryError extends Error {
     // mysql2's code such as ER_LOCK_DEADLOCK or PROTOCOL_CONNECTION_LOST, the socket's such as
