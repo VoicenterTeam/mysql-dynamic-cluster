@@ -122,8 +122,11 @@ load the `INSERT INTO metadata` then met a node that had no `metadata`
 table yet (`ER_NO_SUCH_TABLE`, 1146), the run failed and hashing stayed
 off. The checks of the timer after the run, and `updateNodeForService`,
 still go through the cluster. The run stays on its pool when a pool turns
-valid or invalid during it, and a failure of that pool ends the run. Before,
-each statement went to the best valid pool of the moment. The run logs the
+valid or invalid during it. Before, each statement went to the best valid
+pool of the moment. A failure of that pool in the drop or `_createDB` ends
+the run. In the upgrade steps and the node rows it is logged and the run
+goes on, and the checks of the timer after a failed first check go through
+the cluster. The run logs the
 name of its pool at `info`: the lines of a failed statement do not name it,
 where `cluster.query()` did. With no valid pool the version check logs
 "No valid node to create the hashing database on" and returns `false`,
