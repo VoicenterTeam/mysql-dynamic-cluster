@@ -96,7 +96,8 @@ recreate the helper schema on next boot.
 3. **Insert nodes.** `_insertNodes()` registers every pool currently
    in `GaleraCluster.pools` into the helper database's `node` table
    ([src/cluster/ClusterHashing.ts](../../src/cluster/ClusterHashing.ts)).
-4. **Prime cache and arm timer.** Awaits `_checkHashing()` once; that
+4. **Prime cache and arm timer.** Awaits `_checkHashing()` once, on the
+   pool of the setup run since #179; that
    method fetches the current service-to-node mapping, schedules itself
    to run again, and sets `connected` to whether the check succeeded
    (since 3.2.2 — before, `connected = true` was set regardless, so a
@@ -104,6 +105,24 @@ recreate the helper schema on next boot.
    Until `connected` flips to `true`, callers of `getNodeByService` /
    `updateNodeForService` are short-circuited by guards in
    `GaleraCluster` (see below).
+
+**One node for the whole setup (#179).** Every statement of steps 1 to 4
+of a run goes to one pool: the first valid pool, in the order of the
+settings, chosen when the run first needs one. That covers the version
+check, the drop, `_createDB` or `_upgradeInPlace`, `_insertNodes` and the
+first `_checkHashing`. They go to that pool directly
+(`pool.query`, with the values bound by the server for the procedure
+calls). Each of these statements went to one node before too
+(`maxRetry: 1`), but not always the same one. Galera applies DDL on the node that ran
+it before the statement returns, and on the other nodes a little later.
+Before, the schema, the `metadata` row, the node rows and the first check
+went through `cluster.query()` and `cluster.execute()`, to any node. Under
+load the `INSERT INTO metadata` then met a node that had no `metadata`
+table yet (`ER_NO_SUCH_TABLE`, 1146), the run failed and hashing stayed
+off. The checks of the timer after the run, and `updateNodeForService`,
+still go through the cluster. With no valid pool the version check logs
+"No valid node to create the hashing database on" and returns `false`,
+the drop throws the same error, and the run ends there with hashing off.
 
 Since 4.1.1 a second `connect` while one runs gets the promise of the
 first, so the steps run once. After `stop()` the next `connect` starts a
@@ -137,10 +156,12 @@ The order of operations
 4. `multiStatementQuery` with the metadata payload.
 5. `INSERT INTO metadata (version) VALUES (${_databaseVersion});`.
 
-Steps 2 to 4 run on the first valid pool, in the order of the settings.
+Every step runs on the pool of the setup run, the first valid pool in the
+order of the settings: steps 2 to 4 since 4.1.1, steps 1 and 5 since #179.
 Hashing starts after the first pool that connected, which need not be the
-first pool. With no valid pool, `_createDB` throws before step 2. Since
-4.1.1. Before, it used `pools[0]` whatever its state.
+first pool. With no valid pool, `_createDB` throws before step 1 (since
+#179; before step 2 since 4.1.1), and a run of `connect()` has thrown
+already, at the drop. Before, it used `pools[0]` whatever its state.
 
 The version row is inserted **last**: presence of the row is the
 implicit success signal for the next `connect`.
@@ -158,7 +179,8 @@ nodes / 127 services). The asset paths are resolved against
 
 Iterates `cluster.pools` and calls
 `SP_NodeInsert(pool.id, pool.name, pool.host, pool.port)` for each,
-through `cluster.execute()` since 4.0.0: the values are bound by the
+on the pool of the setup run since #179, before that through
+`cluster.execute()` since 4.0.0: the values are bound by the
 server, so a node with `NO_BACKSLASH_ESCAPES` takes them too.
 The procedure is idempotent — the `(ip, port)` unique constraint on
 `node` means re-running this on an already-populated helper schema is
@@ -180,7 +202,8 @@ Each tick:
 
 1. Bails if `_timer.active` is false (i.e. `stop()` has been called).
 2. Runs `SELECT FN_GetServiceNodeMapping() AS Result;` against the
-   helper database.
+   helper database: the first check on the pool of the setup run (#179),
+   the checks of the timer through `cluster.query()` with `maxRetry: 1`.
 3. Treats the returned `Result` as an `IServiceNodeMap[]` and writes
    every `(ServiceID, NodeID)` row into `_serviceNodeMap`.
 4. Re-arms the timer via `_nextCheckHashing`.

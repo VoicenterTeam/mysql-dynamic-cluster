@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Cluster hashing sets up its schema on one node** (#179). Every statement of a setup run of `ClusterHashing.connect()` goes to one pool, the first valid pool in the order of the settings: the version check, the drop, the schema, the `metadata` row, the node rows and the first check. Before, each went through `cluster.query()` or `cluster.execute()` to whichever node they picked. Galera applies DDL on the other nodes a little after the statement returns, so under load the `INSERT INTO metadata` could meet a node with no `metadata` table yet (`ER_NO_SUCH_TABLE`, 1146). The run then failed, and hashing stayed off until the next start. The checks of the timer and `updateNodeForService` still go through the cluster. No schema change.
+
 ## 4.3.1-rc.1 (2026-11-29)
 
 ### Fixed
