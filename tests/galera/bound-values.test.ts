@@ -143,6 +143,11 @@ describeRig('cluster hashing on MySQL 8.0.42', () => {
 
     beforeAll(async () => {
         const env = readEnv();
+        // Every run takes the create path of the hashing schema (#179). The schema is dropped
+        // first, as root on node 1. Before, only the first run after `up` created it, and the
+        // runs after it found it there
+        const root = await rootTo(env, 1);
+        await cleanUp(() => root.query(`DROP SCHEMA IF EXISTS ${SCHEMA}`), () => root.end());
         // from dist/: see the top of the file
         const built = require('../../dist/index');
         cluster = built.createPoolCluster({
