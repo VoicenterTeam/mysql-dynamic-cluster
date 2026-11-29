@@ -25,6 +25,9 @@ const RESET_TIMEOUT = 1000;
 // time of the slower path the row rules out, such as a second probeTimeout: a process under
 // load can stand still for some hundreds of ms, so a margin of that size tells nothing
 const AT_LEAST = (ms: number) => ms - 10;
+// A path with no timer of its own, such as the drop at packets out of order, gets the margin a
+// timer of one second gets: well before a timeout of the query, and a late drop still shows
+const AT_ONCE = AT_LEAST(1000);
 
 // loopback only: a hang here is a bug, not a slow network
 jest.setTimeout(20000);
@@ -408,8 +411,10 @@ describe('a node health gives up while the borrow probes it', () => {
         await pause(PROBE_IDLE + 100);
         const from = servers.map(s => s.order().length);
         // The new pooled connections of node 1 from here on, as its mysql2 pool counts them.
-        // Not the logins at the server: the check runs here with a short timeout, and drops a
-        // connection that still logs in, which the server counts as pooled (#178)
+        // Not the logins at the server: the checks of the first row, 200 ms apart with a timeout
+        // of 100 ms, each open a new connection and drop one that still logs in, which the
+        // server counts as pooled (#178). The passive row asks on the held connection, and is
+        // counted the same way
         let opened = 0;
         cluster.pools[0]._pool.on('connection', () => opened++);
         servers[0].holdPings();
@@ -580,8 +585,8 @@ describe('packets out of order', () => {
 
         expect([failure.code, failure.expected, failure.received, failure.nodeId])
             .toEqual(['MDC_PACKETS_OUT_OF_ORDER', 1, 5, 1]);
-        // not after the timeout of the query
-        expect([failure.sent, outcome.sent, took < AT_LEAST(TIMEOUT)]).toEqual([true, true, true]);
+        // at once, well before the timeout of the query
+        expect([failure.sent, outcome.sent, took < AT_ONCE]).toEqual([true, true, true]);
         await until(() => server.open() === 0, 'the connection to close', server.open);
         expect(stats(cluster)).toEqual({ used: 0, idle: 0, pending: 0 });
     });
@@ -615,7 +620,7 @@ describe('packets out of order', () => {
 
             expect([failure.code, failure.sent, failure.nodeId, failure.expected])
                 .toEqual(['MDC_PACKETS_OUT_OF_ORDER', true, 1, 1]);
-            expect([took < AT_LEAST(TIMEOUT), servers[0].order()])
+            expect([took < AT_ONCE, servers[0].order()])
                 .toEqual([true, ['prepare ' + APP_SQL, 'execute']]);
             await until(() => servers[0].open() === 0, 'the connection to close', servers[0].open);
             expect(second).not.toHaveBeenCalled();
