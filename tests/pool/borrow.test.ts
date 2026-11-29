@@ -21,6 +21,13 @@ const PROBE_IDLE = 1000;
 const PROBE_TIMEOUT = 1000;
 // the default resetTimeout
 const RESET_TIMEOUT = 1000;
+// Wall-clock bounds (#178). A lower bound shows that a timer ran. An upper bound is the least
+// time of the slower path the row rules out, such as a second probeTimeout: a process under
+// load can stand still for some hundreds of ms, so a margin of that size tells nothing
+const AT_LEAST = (ms: number) => ms - 10;
+// A path with no timer of its own, such as the drop at packets out of order, gets the margin a
+// timer of one second gets: well before a timeout of the query, and a late drop still shows
+const AT_ONCE = AT_LEAST(1000);
 
 // loopback only: a hang here is a bug, not a slow network
 jest.setTimeout(20000);
@@ -293,8 +300,9 @@ describe('the probe of an idle connection', () => {
         // the ping on the old connection, the statement on a new one that needed no ping
         expect([answer, since(server, from), server.logins() - logins])
             .toEqual(['answered', ['ping', APP_SQL], 1]);
-        expect(took).toBeGreaterThanOrEqual(PROBE_TIMEOUT - 10);
-        expect(took).toBeLessThan(PROBE_TIMEOUT + 400);
+        // one probeTimeout, not two
+        expect(took).toBeGreaterThanOrEqual(AT_LEAST(PROBE_TIMEOUT));
+        expect(took).toBeLessThan(AT_LEAST(2 * PROBE_TIMEOUT));
         await until(() => server.open() === 1, 'the old connection to close', server.open);
         expect(stats(cluster)).toEqual({ used: 0, idle: 1, pending: 0 });
     });
@@ -323,7 +331,8 @@ describe('the probe of an idle connection', () => {
         const took = Date.now() - started;
 
         expect(since(server, from)).toEqual(['ping', APP_SQL, 'ping', APP_SQL]);
-        expect([took >= 290, took < 700]).toEqual([true, true]);
+        // the probeTimeout of the settings, not the default
+        expect([took >= AT_LEAST(300), took < AT_LEAST(PROBE_TIMEOUT)]).toEqual([true, true]);
     });
 });
 
@@ -400,16 +409,23 @@ describe('a node health gives up while the borrow probes it', () => {
         await until(() => stats(cluster).idle === 3, 'three idle connections',
             () => stats(cluster));
         await pause(PROBE_IDLE + 100);
-        const [from, logins] = [servers.map(s => s.order().length), servers[0].logins()];
+        const from = servers.map(s => s.order().length);
+        // The new pooled connections of node 1 from here on, as its mysql2 pool counts them.
+        // Not the logins at the server: the checks of the first row after the first failed one,
+        // 200 ms apart with a timeout of 100 ms, each open a new connection, and drop it when
+        // its login outlasts the timeout, which the server counts as pooled (#178). The passive
+        // row asks on the held connection, and is counted the same way
+        let opened = 0;
+        cluster.pools[0]._pool.on('connection', () => opened++);
         servers[0].holdPings();
         servers[0].ignoreChecks();
-        return { cluster, servers, from, logins };
+        return { cluster, servers, from, opened: () => opened };
     };
 
     it('given up during the first probe: one probeTimeout, not three, then the next node',
         async () => {
             // a check every 200 ms, and one failed check takes the node down
-            const { cluster, servers, from, logins } =
+            const { cluster, servers, from, opened } =
                 await cutOff({ interval: 200, timeout: 100, fall: 1 });
 
             const started = Date.now();
@@ -419,14 +435,15 @@ describe('a node health gives up while the borrow probes it', () => {
             expect(answer).toBeTruthy();
             expect(since(servers[0], from[0])).toEqual(['ping']);
             expect(since(servers[1], from[1])).toEqual([APP_SQL]);
-            expect(servers[0].logins()).toBe(logins);
-            expect([took >= PROBE_TIMEOUT - 10, took < PROBE_TIMEOUT + 400]).toEqual([true, true]);
+            expect(opened()).toBe(0);
+            expect([took >= AT_LEAST(PROBE_TIMEOUT), took < AT_LEAST(2 * PROBE_TIMEOUT)])
+                .toEqual([true, true]);
         });
 
     it('by passive health: the probe after the check that the lost connection started',
         async () => {
             // no check of the timer: only the one passive health starts, which gets no answer
-            const { cluster, servers, from, logins } =
+            const { cluster, servers, from, opened } =
                 await cutOff({ interval: LONG, timeout: 300 });
 
             const started = Date.now();
@@ -437,8 +454,9 @@ describe('a node health gives up while the borrow probes it', () => {
             expect(cluster.nodes()[0].isValid).toBe(false);
             expect(since(servers[0], from[0])).toEqual(['ping', 'ping']);
             expect(since(servers[1], from[1])).toEqual([APP_SQL]);
-            expect(servers[0].logins()).toBe(logins);
-            expect([took >= 2 * PROBE_TIMEOUT - 10, took < 2 * PROBE_TIMEOUT + 400])
+            expect(opened()).toBe(0);
+            // two probeTimeouts, not three
+            expect([took >= AT_LEAST(2 * PROBE_TIMEOUT), took < AT_LEAST(3 * PROBE_TIMEOUT)])
                 .toEqual([true, true]);
         });
 });
@@ -489,7 +507,8 @@ describe('the probe and the ping of the reaper', () => {
 
         expect([answer, since(server, from), server.logins() - logins])
             .toEqual(['answered', ['ping', APP_SQL], 1]);
-        expect([took >= PROBE_TIMEOUT - 10, took < PROBE_TIMEOUT + 400]).toEqual([true, true]);
+        expect([took >= AT_LEAST(PROBE_TIMEOUT), took < AT_LEAST(2 * PROBE_TIMEOUT)])
+            .toEqual([true, true]);
     });
 
     it('the ping of the reaper that never answers: the next connection after probeTimeout',
@@ -505,7 +524,8 @@ describe('the probe and the ping of the reaper', () => {
 
             expect([answer, since(server, from), server.logins() - logins])
                 .toEqual(['answered', ['ping', APP_SQL], 1]);
-            expect([took >= PROBE_TIMEOUT - 10, took < PROBE_TIMEOUT + 400]).toEqual([true, true]);
+            expect([took >= AT_LEAST(PROBE_TIMEOUT), took < AT_LEAST(2 * PROBE_TIMEOUT)])
+                .toEqual([true, true]);
         });
 });
 
@@ -565,7 +585,8 @@ describe('packets out of order', () => {
 
         expect([failure.code, failure.expected, failure.received, failure.nodeId])
             .toEqual(['MDC_PACKETS_OUT_OF_ORDER', 1, 5, 1]);
-        expect([failure.sent, outcome.sent, took < 500]).toEqual([true, true, true]);
+        // at once, well before the timeout of the query
+        expect([failure.sent, outcome.sent, took < AT_ONCE]).toEqual([true, true, true]);
         await until(() => server.open() === 0, 'the connection to close', server.open);
         expect(stats(cluster)).toEqual({ used: 0, idle: 0, pending: 0 });
     });
@@ -599,7 +620,7 @@ describe('packets out of order', () => {
 
             expect([failure.code, failure.sent, failure.nodeId, failure.expected])
                 .toEqual(['MDC_PACKETS_OUT_OF_ORDER', true, 1, 1]);
-            expect([took < 500, servers[0].order()])
+            expect([took < AT_ONCE, servers[0].order()])
                 .toEqual([true, ['prepare ' + APP_SQL, 'execute']]);
             await until(() => servers[0].open() === 0, 'the connection to close', servers[0].open);
             expect(second).not.toHaveBeenCalled();
@@ -701,7 +722,8 @@ describe('getConnection()', () => {
             await until(() => server.open() === 0, 'the connection to close', server.open);
             const took = Date.now() - started;
 
-            expect([server.order(), took < RESET_TIMEOUT / 2]).toEqual([['reset'], true]);
+            // not after resetTimeout
+            expect([server.order(), took < AT_LEAST(RESET_TIMEOUT)]).toEqual([['reset'], true]);
             expect(stats(cluster)).toEqual({ used: 0, idle: 0, pending: 0 });
             const failed = warned.mock.calls.filter(([message]) => /reset .* failed/.test(message));
             expect(failed).toHaveLength(1);
