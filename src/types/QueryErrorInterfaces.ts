@@ -9,7 +9,9 @@ export interface INodeError {
  * What a failed cluster.query() rejects with: the error of the node tried last, as mysql2 or
  * the socket made it, not a wrapper. A field of mysql2 is there when mysql2 set it. The package
  * adds `nodeId`, `sent` and `nodeErrors`. A query whose signal aborted rejects with the reason
- * of the signal instead, which is the app's and has none of these. An error the app handed
+ * of the signal instead, as it is, and none of these are written on it. A signal without a
+ * reason, as a polyfill may give, rejects with an Error the package makes: the name
+ * AbortError and the code ABORT_ERR, as the AbortError of Node has. An error the app handed
  * failWaiting() is one object that many queries share. Its `nodeId` and `sent` are the same
  * for all of them. Its lists are those of the query that rejected with it last, and the
  * queries of one call reject at about the same time, so a catch can already see the lists of
