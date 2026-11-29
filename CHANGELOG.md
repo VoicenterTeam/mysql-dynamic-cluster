@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A `warn` line when the idle ping closes connections** (#102). The first connection that a pool's idle ping closes is also one `warn` line, and after that at most one every 10 minutes. The line carries `pool`, `idlePing: 'closed'`, `closed` (how many since the last such line) and `idleCheckInterval`. Its text says that `idleCheckInterval` may be above the idle timeout of the network path when this keeps happening. Before, each close was only a `debug` line, so a ping that kept failing did not show at the default log level. The `debug` line per connection stays. A node without a `healthCheck` block has no idle ping and never writes this line.
+- **`disconnect()` lets a connection whose idle ping is out log out** (#102). `disconnect()` asks mysql2 to log out of every connection, and mysql2 queues that logout behind a ping that is still out. Such a connection used to be dropped at once, so the logout never went out and the server counted an aborted client. It now gets 2 s: a ping answered in that time lets the logout go out. A ping that is never answered keeps the logout waiting, and the connection is dropped with its socket after the 2 s. The timer keeps no process alive, but that socket can keep a process that waits to exit up to 2 s after `disconnect()`.
+
 ## 4.3.0 (2026-11-29)
 
 The same code as 4.3.0-rc.1, which vc-dal tested on its unit and MySQL contract suites and a three-node Galera rig. vc-dal 3.0.1 reads `nodeErrors`.
