@@ -120,8 +120,8 @@ Before, the schema, the `metadata` row, the node rows and the first check
 went through `cluster.query()` and `cluster.execute()`, to any node. Under
 load the `INSERT INTO metadata` then met a node that had no `metadata`
 table yet (`ER_NO_SUCH_TABLE`, 1146), the run failed and hashing stayed
-off. The checks of the timer after the run, and `updateNodeForService`,
-still go through the cluster. The run stays on its pool when a pool turns
+off. The checks of the timer after the run, and the first write of
+`updateNodeForService`, still go through the cluster. The run stays on its pool when a pool turns
 valid or invalid during it. Before, each statement went to the best valid
 pool of the moment. A failure of that pool in the drop or `_createDB` ends
 the run. In the upgrade steps and the node rows it is logged and the run
@@ -253,8 +253,12 @@ last setup run is valid, the write goes once more to that pool, which has
 them, as `pool.query` with the values bound by the server. The procedure
 is an upsert, so a second write is safe. A pass pins the service as above
 and logs a `debug` line; a failure of that second write is logged at
-`error`, as any other failure of the write is. Before, the write was only
-logged, and the next query of that service wrote again.
+`error`, as any other failure of the write is. The cluster's own
+`Query failed in pool` line for the first write stays either way. Before,
+the write was only logged, and the next query of that service wrote again.
+Not covered: 1049, unknown database, from the `USE` of the pool on a node
+that has not yet applied `CREATE SCHEMA`; the same lag, rarer, and the
+next query of that service writes again.
 
 The fallback service id (`0` / `${clusterName}_mdc`) inserted by
 `GaleraCluster.query` when the caller supplies neither `serviceId`

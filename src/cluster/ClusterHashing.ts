@@ -183,7 +183,7 @@ export class ClusterHashing {
                 this._serviceNodeMap.set(serviceId, nodeId);
                 this._logger.debug(`Node ${e.nodeId} had not yet applied the hashing setup ` +
                     `(${e.code}): service ${serviceId} written on pool ${pool.name}`,
-                    { serviceId, nodeId: e.nodeId, code: e.code, pool: pool.name });
+                    { serviceId, behindNodeId: e.nodeId, code: e.code, pool: pool.name });
             } catch (again) {
                 this._logger.error(again.message);
             }

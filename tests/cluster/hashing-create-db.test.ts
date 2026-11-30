@@ -183,28 +183,33 @@ describe('updateNodeForService on a node that has not caught up', () => {
 
     const failure = (errno: number, nodeId: number) =>
         Object.assign(new Error('failed with ' + errno), { errno, code: 'E' + errno, nodeId });
-    // connected, with pools[1] as the pool of the setup; the cluster fails the write with `error`
+    // connected, with pools[1] as the pool of the setup; the cluster fails the write with `error`.
+    // The node that failed (3 in most rows) is not the one the service is pinned to (2)
     const connected = async (error: Error) => {
         const pools = [pool(1, false), pool(2, true), pool(3, true)];
+        pools.forEach(candidate => {
+            candidate.query = jest.fn(async (sql: string) =>
+                sql.includes('FN_GetServiceNodeMapping') ? [{ Result: [] }] : []);
+        });
         const hashing = makeHashing(pools);
         hashing._cluster.execute = jest.fn().mockRejectedValue(error);
         await hashing.connect();
-        pools[1].query.mockClear();
+        expect(hashing.connected).toBe(true);
         jest.clearAllMocks();
         return { pools, hashing };
     };
     const ONCE_MORE = ['CALL SP_NodeServiceUpdate(?, ?);', { database: 'c_x', execute: true }, {},
-        { values: [5, 3] }];
+        { values: [5, 2] }];
 
     it.each([1452, 1305])('%s from another node: once more on the pool of the setup, pinned',
         async errno => {
             const { pools, hashing } = await connected(failure(errno, 3));
 
-            await hashing.updateNodeForService(5, 3);
+            await hashing.updateNodeForService(5, 2);
 
             expect(hashing._cluster.execute).toHaveBeenCalledTimes(1);
             expect(pools[1].query.mock.calls).toEqual([ONCE_MORE]);
-            expect(hashing.getNodeByService(5)).toBe(3);
+            expect(hashing.getNodeByService(5)).toBe(2);
             expect(Logger.error).not.toHaveBeenCalled();
             expect((Logger.debug as jest.Mock).mock.calls[0][0]).toContain('not yet applied');
             hashing.stop();
@@ -219,7 +224,7 @@ describe('updateNodeForService on a node that has not caught up', () => {
         const { pools, hashing } = await connected(error());
         change(pools);
 
-        await hashing.updateNodeForService(5, 3);
+        await hashing.updateNodeForService(5, 2);
 
         expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 0, 0]);
         expect(hashing.getNodeByService(5)).toBeUndefined();
@@ -227,11 +232,35 @@ describe('updateNodeForService on a node that has not caught up', () => {
         hashing.stop();
     });
 
+    it('an earlier pool turned valid after the setup: once more on the pool of the setup',
+        async () => {
+            const { pools, hashing } = await connected(failure(1452, 3));
+            pools[0].status.isValid = true;
+
+            await hashing.updateNodeForService(5, 2);
+
+            expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 1, 0]);
+            expect(hashing.getNodeByService(5)).toBe(2);
+            hashing.stop();
+        });
+
+    it('no setup run yet: logged, not sent again', async () => {
+        const pools = [pool(1, true), pool(2, true)];
+        const hashing = makeHashing(pools);
+        hashing._cluster.execute = jest.fn().mockRejectedValue(failure(1452, 2));
+
+        await hashing.updateNodeForService(5, 2);
+
+        expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 0]);
+        expect(hashing.getNodeByService(5)).toBeUndefined();
+        expect(Logger.error).toHaveBeenCalledTimes(1);
+    });
+
     it('the second attempt fails too: its error is logged, not pinned', async () => {
         const { pools, hashing } = await connected(failure(1452, 3));
         pools[1].query.mockRejectedValueOnce(new Error('failed again'));
 
-        await hashing.updateNodeForService(5, 3);
+        await hashing.updateNodeForService(5, 2);
 
         expect(pools[1].query).toHaveBeenCalledTimes(1);
         expect(hashing.getNodeByService(5)).toBeUndefined();
