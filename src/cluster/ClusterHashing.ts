@@ -159,8 +159,10 @@ export class ClusterHashing {
      * @param nodeId pool where hashing data
      */
     public async updateNodeForService(serviceId: number, nodeId: number) {
+        const sql = 'CALL SP_NodeServiceUpdate(?, ?);';
+        const values = [serviceId, nodeId];
         try {
-            await this._cluster.execute('CALL SP_NodeServiceUpdate(?, ?);', [serviceId, nodeId], {
+            await this._cluster.execute(sql, values, {
                 maxRetry: 1,
                 database: this._database,
                 redis: false
@@ -168,9 +170,28 @@ export class ClusterHashing {
 
             this._serviceNodeMap.set(serviceId, nodeId);
         } catch (e) {
-            this._logger.error(e.message);
+            // A node that has not yet applied the node rows (1452) or the procedure (1305) the
+            // setup wrote: Galera applies them there a little after they returned (#185). Once
+            // more on the node of the setup, which has them. The call is an upsert
+            const pool = this._setupPool;
+            const behind = ClusterHashing._behindCodes.has(e?.errno);
+            if (!behind || !pool?.status.isValid || e?.nodeId === pool.id) {
+                return this._logger.error(e.message);
+            }
+            try {
+                await pool.query(sql, { database: this._database, execute: true }, {}, { values });
+                this._serviceNodeMap.set(serviceId, nodeId);
+                this._logger.debug(`Node ${e.nodeId} had not yet applied the hashing setup ` +
+                    `(${e.code}): service ${serviceId} written on pool ${pool.name}`,
+                    { serviceId, nodeId: e.nodeId, code: e.code, pool: pool.name });
+            } catch (again) {
+                this._logger.error(again.message);
+            }
         }
     }
+
+    // the errors of a node that has not yet applied what the setup wrote, see updateNodeForService
+    private static readonly _behindCodes = new Set([1452, 1305]);
 
     /**
      * Get node / pool from hashing by service ID

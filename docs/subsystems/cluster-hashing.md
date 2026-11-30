@@ -243,6 +243,19 @@ database, through `cluster.execute()` since 4.0.0, then writes the same `(servic
 waiting for the next refresh tick. Errors are caught and logged; the
 caller never sees a failure from the hashing write.
 
+**A node that has not caught up (#185).** Galera applies the node rows and
+the procedures of the setup on the other nodes a little after they
+returned, so the first writes after a setup can reach a node that has not
+applied them: `SP_NodeServiceUpdate` then fails with 1452 (no such node
+row, the foreign key of `node_services`) or 1305 (no such procedure). On
+those two codes, when the error came from another node and the pool of the
+last setup run is valid, the write goes once more to that pool, which has
+them, as `pool.query` with the values bound by the server. The procedure
+is an upsert, so a second write is safe. A pass pins the service as above
+and logs a `debug` line; a failure of that second write is logged at
+`error`, as any other failure of the write is. Before, the write was only
+logged, and the next query of that service wrote again.
+
 The fallback service id (`0` / `${clusterName}_mdc`) inserted by
 `GaleraCluster.query` when the caller supplies neither `serviceId`
 nor `serviceName`

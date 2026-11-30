@@ -5,6 +5,7 @@
 ### Fixed
 
 - **Cluster hashing sets up its schema on one node** (#179). Every statement of a setup run of `ClusterHashing.connect()` goes to one pool, the first valid pool in the order of the settings: the version check, the drop, the schema, the `metadata` row, the upgrade checks and their statements, the node rows and the first check. The run stays on that pool when another pool turns valid during it, and logs its name at `info`. Before, each went through `cluster.query()` or `cluster.execute()` to whichever node they picked. Galera applies DDL on the other nodes a little after the statement returns, so under load the `INSERT INTO metadata` could meet a node with no `metadata` table yet (`ER_NO_SUCH_TABLE`, 1146). The run then failed, and hashing stayed off until the next start. The checks of the timer and `updateNodeForService` still go through the cluster. No schema change.
+- **A pin is written once more on the setup node when another node has not caught up** (#185). `updateNodeForService` goes through the cluster, and right after a setup run it could reach a node that had not yet applied the node rows or the procedure: `SP_NodeServiceUpdate` failed with 1452 or 1305, logged at `error`, and that query's service was not pinned until the next one. On those two codes from another node, the write now goes once more to the pool of the setup run while it is valid. Any other failure is logged as before.
 
 ## 4.3.1-rc.1 (2026-11-29)
 

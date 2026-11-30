@@ -23,7 +23,7 @@ tests/
     hashing.test.ts              # ClusterHashing wiring against a live cluster + helper schema (stale)
     hashing-upgrade.test.ts      # Hashing schema: backward compatible upgrade in place
     hashing-restart.test.ts      # Cluster hashing after stop(): a second connect, a check that ends late
-    hashing-create-db.test.ts    # _createDB runs its statements on the first valid pool, and none when no pool is valid (#43); a setup run of connect() sends every statement to that pool, and the checks of the timer through the cluster (#179)
+    hashing-create-db.test.ts    # _createDB runs its statements on the first valid pool, and none when no pool is valid (#43); a setup run of connect() sends every statement to that pool, and the checks of the timer through the cluster (#179); updateNodeForService sends a write that failed with 1452 or 1305 on another node once more to the pool of the setup (#185)
     hashing-connect-overlap.test.ts # Two connect() calls of cluster hashing that overlap (#61): one shared run, a stop() during the schema steps, steps that never interleave; the status check with its timer off
     no-valid-pool-cache.test.ts  # GaleraCluster.query when no pool is valid: stale cache fallback
     named-values.test.ts         # object values: always escaped, an escapeNamedValues option ignored, the setting refused
