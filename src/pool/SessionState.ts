@@ -93,7 +93,8 @@ export class SessionState {
      * was not sent: a reset that failed or ran out of time has destroyed the connection by
      * then, and a USE or DO 0 that failed left it dirty
      * @param database left out or empty: the one of the pool, as the change of user of earlier releases
-     * took it
+     * took it. When the pool has none either, no USE: the statement runs on the database the
+     * connection is on, which may be none (#186)
      * @param timeout timeout of the USE and the DO 0, the one of the query. 0 means none
      * @param valuesInText the statement has values written into its text: see
      * noBackslashEscapes()
@@ -115,6 +116,17 @@ export class SessionState {
             });
         };
         const use = () => {
+            // MySQL has no USE back to no database, and answers one with an empty name with
+            // 1046, no database selected (#186). The statement runs on the database the
+            // connection is on. A text execute() prepared on another one, or while that one was
+            // not known, would run there: closed, so it is prepared again. While the database
+            // is not known, each execute() prepares its text again
+            if (!database) {
+                if (session.database === undefined || session.statementsIn !== session.database) {
+                    SessionState._closeStatements(connection, session);
+                }
+                return learnMode();
+            }
             if (session.database === database) return learnMode();
             // A statement prepared in another database must not run in this one. Back in the
             // one they were prepared in, such as after a header with 0x4000, they stay
@@ -189,7 +201,8 @@ export class SessionState {
     public executed(connection: mysql.PoolConnection, sql: string): void {
         const session = this._session(connection);
         const texts = session.statements ??= new Set<string>();
-        // prepare() just made it the database of the session
+        // prepare() just made it the database of the session, or, for a statement with no
+        // database on a pool with none, left the one the connection is on, maybe not known
         session.statementsIn = session.database;
         // to the end: the order is the one of the last use, as in the cache of mysql2
         texts.delete(sql);

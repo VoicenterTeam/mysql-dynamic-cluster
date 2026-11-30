@@ -161,6 +161,8 @@ const listen = async (connections = 1): Promise<INode> => {
             }
             if (sql.startsWith('USE ')) {
                 if (mode === 'refuses USE') return refuse(1049, 'Unknown database');
+                // as MySQL 8.0.42 answers USE with an empty name (#186)
+                if (sql === 'USE ``') return refuse(1046, 'No database selected');
                 // the schema is tracked: the header says the session changed
                 return ok(SESSION_STATE_CHANGED);
             }
@@ -213,10 +215,10 @@ afterEach(() => jest.restoreAllMocks());
 // Nodes with ids 1, 2, ... on the database d, each pool with one connection: the next call on
 // a node gets the connection the call before it had. The health check asks on a connection of
 // its own, and no check runs after the one of connect(). `legacy`: no healthCheck block, the
-// check asks through the pool
-const clusterOf = async (nodes: INode[], legacy = false): Promise<any> => {
+// check asks through the pool. `database`: the one of the pools, '' for none
+const clusterOf = async (nodes: INode[], legacy = false, database = 'd'): Promise<any> => {
     const defaultPoolSettings: any = {
-        user: 'u', password: 'p', database: 'd', flags: [], connectionLimit: 1,
+        user: 'u', password: 'p', database, flags: [], connectionLimit: 1,
         healthCheck: { interval: LONG, passive: false },
         idleCheckInterval: LONG, queryTimeout: 2000, resetTimeout: RESET
     };
@@ -317,6 +319,57 @@ describe('a query on another database', () => {
         expect([error.errno, error.sent]).toEqual([1049, false]);
         // the server kept the database of the pool, so the next query sends no USE
         expect(node.app()).toEqual(['USE `nope`', 'reset', CLEAN]);
+    });
+});
+
+// #186. MySQL has no USE back to no database, and refuses USE with an empty name. A pool with
+// no database sends no USE for a query with none: the query runs on the database the
+// connection is on, which may be none
+describe('a pool with no database', () => {
+    it('a query with none after one on another database: no USE, it runs there', async () => {
+        const node = await listen();
+        const cluster = await clusterOf([node], false, '');
+
+        await call(cluster, CLEAN, { database: 'other' });
+        const { error } = await call(cluster, CLEAN);
+
+        expect(error).toBeUndefined();
+        expect(node.app()).toEqual(['USE `other`', CLEAN, CLEAN]);
+    });
+
+    it('a query with none after the app had the connection: the reset, and no USE', async () => {
+        const node = await listen();
+        const cluster = await clusterOf([node], false, '');
+        const { connection } = await cluster.getConnection();
+        await connection.promise().query(APP_USE);
+        connection.release();
+
+        const { error } = await call(cluster, CLEAN);
+
+        expect(error).toBeUndefined();
+        expect(node.app()).toEqual([APP_USE, 'reset', CLEAN]);
+    });
+
+    it('a query with none after a header that says the session changed: no USE', async () => {
+        const node = await listen();
+        const cluster = await clusterOf([node], false, '');
+
+        await call(cluster, APP_USE);
+        const { error } = await call(cluster, CLEAN);
+
+        expect(error).toBeUndefined();
+        expect(node.app()).toEqual([APP_USE, CLEAN]);
+    });
+
+    it('a query on a database still sends USE, also after a query with none', async () => {
+        const node = await listen();
+        const cluster = await clusterOf([node], false, '');
+
+        await call(cluster, CLEAN);
+        await call(cluster, CLEAN, { database: 'other' });
+        await call(cluster, CLEAN, { database: 'other' });
+
+        expect(node.app()).toEqual([CLEAN, 'USE `other`', CLEAN, CLEAN]);
     });
 });
 

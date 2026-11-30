@@ -411,7 +411,23 @@ every other command of the pool. `query()` and
   query as the statement is, see the time limit of a command below. A `USE` that fails or
   times out rejects with `sent: false`, and the next node may be tried. A
   timed-out one destroys the connection with its socket, as a timed-out
-  statement does.
+  statement does. With no database for the statement and none for the
+  pool (`database: ''`, the default), no `USE` goes first: the statement
+  runs on the database the connection is on, which may be none. MySQL has
+  no `USE` back to no database, and answers one with an empty name with
+  1046, no database selected (#186). A text `execute()` prepared on
+  another database, or while the database of the connection was not
+  known, is closed first and prepared again, so it runs where a text query
+  would; while that database is not known, each `execute()` prepares its
+  text again. On a pool with no database only a statement with a
+  `database` option makes it known again, and a reset keeps it unknown: so
+  after a `getConnection()` or a reply that said the session changed, every
+  `execute()` on that connection prepares again, for as long as the
+  connection lives or until such a statement. Before, such a statement sent that `USE` once its connection
+  had been on a database, had been lent through `getConnection()`, or had
+  a reply whose header said the session changed (such as after a
+  `SET time_zone`), and was rejected. That also failed the legacy health
+  check, which asks through the pool, and `multiStatementQuery()`.
 - **Dirty**, until the next reset: after an error reply on a connection
   that is still alive, since an error reply carries no status flags, or
   after an OK header with bit 1 (a transaction is open) set or bit 2
