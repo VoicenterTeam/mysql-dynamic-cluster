@@ -411,7 +411,13 @@ every other command of the pool. `query()` and
   query as the statement is, see the time limit of a command below. A `USE` that fails or
   times out rejects with `sent: false`, and the next node may be tried. A
   timed-out one destroys the connection with its socket, as a timed-out
-  statement does.
+  statement does. With no database for the statement and none for the
+  pool (`database: ''`, the default), no `USE` goes first: the statement
+  runs on the database the connection is on, which may be none. MySQL has
+  no `USE` back to no database, and answers one with an empty name with
+  1046, no database selected (#186). Before, such a statement sent that
+  `USE` once its connection had been on a database, or was lent through
+  `getConnection()`, and was rejected.
 - **Dirty**, until the next reset: after an error reply on a connection
   that is still alive, since an error reply carries no status flags, or
   after an OK header with bit 1 (a transaction is open) set or bit 2
