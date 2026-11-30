@@ -92,10 +92,10 @@ recreate the helper schema on next boot.
 2. **Drop + recreate on mismatch, upgrade in place on a match.** If the
    version check returned `false`, the helper schema is dropped
    (`DROP SCHEMA IF EXISTS ...`) and rebuilt via `_createDB()`. If it
-   returned `true`, both steps are skipped and `_upgradeInPlace()` runs
-   instead: each of its steps that is needed widens a column or
-   recreates a routine, and drops no data (see `_databaseVersion` above,
-   since 3.2.2).
+   returned `true`, both are skipped and `_upgradeInPlace()` runs
+   instead: it widens a column or recreates a routine where the schema
+   needs it, and drops no data. A step of it that fails is logged and the
+   run goes on (see `_databaseVersion` above, since 3.2.2).
 3. **Insert nodes.** `_insertNodes()` registers every pool currently
    in `GaleraCluster.pools` into the helper database's `node` table
    ([src/cluster/ClusterHashing.ts](../../src/cluster/ClusterHashing.ts)).
