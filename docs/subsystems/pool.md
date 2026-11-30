@@ -419,7 +419,11 @@ every other command of the pool. `query()` and
   another database, or while the database of the connection was not
   known, is closed first and prepared again, so it runs where a text query
   would; while that database is not known, each `execute()` prepares its
-  text again. Before, such a statement sent that `USE` once its connection
+  text again. On a pool with no database only a statement with a
+  `database` option makes it known again, and a reset keeps it unknown: so
+  after a `getConnection()` or a reply that said the session changed, every
+  `execute()` on that connection prepares again, for as long as the
+  connection lives or until such a statement. Before, such a statement sent that `USE` once its connection
   had been on a database, had been lent through `getConnection()`, or had
   a reply whose header said the session changed (such as after a
   `SET time_zone`), and was rejected. That also failed the legacy health

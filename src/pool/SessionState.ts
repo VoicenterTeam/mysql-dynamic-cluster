@@ -201,7 +201,8 @@ export class SessionState {
     public executed(connection: mysql.PoolConnection, sql: string): void {
         const session = this._session(connection);
         const texts = session.statements ??= new Set<string>();
-        // prepare() just made it the database of the session
+        // prepare() just made it the database of the session, or, for a statement with no
+        // database on a pool with none, left the one the connection is on, maybe not known
         session.statementsIn = session.database;
         // to the end: the order is the one of the last use, as in the cache of mysql2
         texts.delete(sql);

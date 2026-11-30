@@ -58,13 +58,15 @@ describeRig('a pool with no database, on Galera', () => {
 
     it('an execute() prepared before the app moved the session runs where a text query does',
         async () => {
-            const bound = async (): Promise<string | null> => {
+            const bound = async (options: object = {}): Promise<string | null> => {
                 const rows = await cluster.execute(
-                    'SELECT DATABASE() AS db, ? AS v', [1], { redis: false }
+                    'SELECT DATABASE() AS db, ? AS v', [1], { redis: false, ...options }
                 ) as any[];
                 return rows[0].db;
             };
-            expect(await bound()).toBe(env.MDC_GALERA_DATABASE);
+            // prepared on that database, whatever the rows before left
+            expect(await bound({ database: env.MDC_GALERA_DATABASE }))
+                .toBe(env.MDC_GALERA_DATABASE);
             // the app's own USE, through query(): the header says the session changed
             await cluster.query('USE information_schema', undefined, { redis: false });
 
