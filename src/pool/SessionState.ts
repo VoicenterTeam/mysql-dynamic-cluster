@@ -117,8 +117,17 @@ export class SessionState {
         };
         const use = () => {
             // MySQL has no USE back to no database, and answers one with an empty name with
-            // 1046, no database selected (#186)
-            if (!database || session.database === database) return learnMode();
+            // 1046, no database selected (#186). The statement runs on the database the
+            // connection is on. A text execute() prepared on another one, or while that one was
+            // not known, would run there: closed, so it is prepared again. While the database
+            // is not known, each execute() prepares its text again
+            if (!database) {
+                if (session.database === undefined || session.statementsIn !== session.database) {
+                    SessionState._closeStatements(connection, session);
+                }
+                return learnMode();
+            }
+            if (session.database === database) return learnMode();
             // A statement prepared in another database must not run in this one. Back in the
             // one they were prepared in, such as after a header with 0x4000, they stay
             if (session.statementsIn !== database) {

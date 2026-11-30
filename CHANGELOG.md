@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **A pool with no database sends no `USE` with an empty name** (#186). With no database for a statement and none for the pool (`database: ''`, the default), no `USE` goes first: the statement runs on the database its connection is on, which may be none. Before, once a statement had put the connection on a database, or the app had it through `getConnection()`, or a reply said the session changed, the next statement with no database sent a `USE` with an empty name. MySQL answers that with 1046, no database selected, so the statement was rejected with `sent: false`. MySQL has no `USE` back to no database. A pool with a database is not affected.
+- **A pool with no database sends no `USE` with an empty name** (#186). With no database for a statement and none for the pool (`database: ''`, the default), no `USE` goes first: the statement runs on the database its connection is on, which may be none. Before, once a statement had put the connection on a database, or the app had it through `getConnection()`, or a reply said the session changed, the next statement with no database sent a `USE` with an empty name. MySQL answers that with 1046, no database selected, so the statement was rejected with `sent: false`. The legacy health check, which asks through the pool, and `multiStatementQuery()` failed the same way. MySQL has no `USE` back to no database. A text `execute()` prepared on another database, or while the database of the connection was not known, is closed and prepared again, so it runs where a text query would; while that database is not known, each `execute()` prepares again. A pool with a database is not affected.
 
 ## 4.3.1-rc.1 (2026-11-29)
 

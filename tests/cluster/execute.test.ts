@@ -388,6 +388,30 @@ describe('execute()', () => {
             ]);
         });
 
+    // #186: a pool with no database sends no USE for a statement with none, which runs on the
+    // database its connection is on. A text prepared on another one would run there
+    it('on a pool with no database: keeps what it prepared while the database stays, closes it ' +
+        'once the session changed', async () => {
+        const node = await listen();
+        const cluster = await clusterWith({ database: '' }, node);
+
+        await cluster.execute(SELECT, ['x'], { database: 'b' });
+        await cluster.execute(SELECT, ['y']);
+        // the header says the session changed: the database is no longer known
+        await cluster.query('USE other');
+        await cluster.execute(SELECT, ['z']);
+        // prepared while the database was not known: the next statement closes it, here the
+        // text query itself, which changes the session again
+        await cluster.query('USE third');
+        await cluster.execute(SELECT, ['w']);
+
+        expect(node.app()).toEqual([
+            'USE `b`', 'prepare ' + SELECT, 'execute ["x"]', 'execute ["y"]', 'USE other',
+            ...closes(1), 'prepare ' + SELECT, 'execute ["z"]',
+            ...closes(2), 'USE third', 'prepare ' + SELECT, 'execute ["w"]'
+        ]);
+    });
+
     it('closes what it prepared before it lends the connection to the app', async () => {
         const node = await listen();
         const cluster = await clusterOf(node);
@@ -590,6 +614,19 @@ describe('a connection whose sql_mode the pool does not know', () => {
         expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_SQL_MODE', false]);
         expect(node.app()).toEqual([ROWS, DO_0]);
     });
+
+    // #186: no USE for a statement with no database on a pool with none, and DO 0 all the same
+    it('on a pool with no database: DO 0 all the same, then the query() with values is refused',
+        async () => {
+            const node = await listen(1, true);
+            const cluster = await clusterWith({ database: '' }, node);
+            await cluster.query(ROWS);
+
+            const { error } = await settle(cluster.query(SELECT, ['x']));
+
+            expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_SQL_MODE', false]);
+            expect(node.app()).toEqual([ROWS, DO_0]);
+        });
 
     it('a server without it: one DO 0, then the statement, and none on the next call',
         async () => {

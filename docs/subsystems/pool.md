@@ -415,9 +415,15 @@ every other command of the pool. `query()` and
   pool (`database: ''`, the default), no `USE` goes first: the statement
   runs on the database the connection is on, which may be none. MySQL has
   no `USE` back to no database, and answers one with an empty name with
-  1046, no database selected (#186). Before, such a statement sent that
-  `USE` once its connection had been on a database, or was lent through
-  `getConnection()`, and was rejected.
+  1046, no database selected (#186). A text `execute()` prepared on
+  another database, or while the database of the connection was not
+  known, is closed first and prepared again, so it runs where a text query
+  would; while that database is not known, each `execute()` prepares its
+  text again. Before, such a statement sent that `USE` once its connection
+  had been on a database, had been lent through `getConnection()`, or had
+  a reply whose header said the session changed (such as after a
+  `SET time_zone`), and was rejected. That also failed the legacy health
+  check, which asks through the pool, and `multiStatementQuery()`.
 - **Dirty**, until the next reset: after an error reply on a connection
   that is still alive, since an error reply carries no status flags, or
   after an OK header with bit 1 (a transaction is open) set or bit 2
