@@ -408,7 +408,8 @@ export class GaleraCluster {
     }
 
     /**
-     * Disconnect all cluster pools
+     * Disconnect all cluster pools. Resolves once each pool ended its mysql2 pool: a pool with
+     * a reset out waits for it, within resetTimeout, see Pool.disconnect() (#193)
      */
     public async disconnect() {
         this._logger.debug("disconnecting all pools");
@@ -420,10 +421,9 @@ export class GaleraCluster {
         this._clusterHashing?.stop();
         // the client is one per process: only a cluster that enabled redis closes it
         if (this._useRedis) Redis.disconnect();
-        this._pools.forEach((pool) => {
-            pool.disconnect();
-        })
+        const closed = this._pools.map((pool) => pool.disconnect());
         Events.emit('disconnected');
+        await Promise.all(closed);
     }
 
     /**

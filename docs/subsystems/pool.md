@@ -136,7 +136,9 @@ there).
 
 `disconnect()` in [src/pool/Pool.ts](../../src/pool/Pool.ts).
 
-Synchronous. Steps:
+Returns a promise since 4.3.1-rc.2 (#193). It resolves once `end()` of
+the mysql2 pool was called: at once when no reset is out on a connection
+of the pool, see [a reset that is out](#a-reset-that-is-out). Steps:
 
 1. Drop the login of a `connect()` that still asks the server for its
    version, socket included, so that `connect()` rejects, opens no pool
@@ -144,7 +146,8 @@ Synchronous. Steps:
    [check connection](#the-check-connection) when the node holds one. Then call
    `this._pool.end(callback)` when a mysql2 pool exists that no earlier
    `disconnect()` ended; the callback only logs an error if one is
-   reported.
+   reported. While a reset is out, `end()` comes after the last one ends,
+   after step 3.
 2. Set `status.active = false` and call `status.stopTimerCheck()` to
    shut down the `PoolStatus` polling timer. A check that is still
    running after this changes nothing and reports nothing. The line
@@ -155,11 +158,11 @@ Synchronous. Steps:
    logged at `warn` since 4.1.1, and `disconnect()` does not throw.
 
 A second `disconnect()` with no `connect()` since the last one returns at
-once: no `end()`, no event and no log line (#172). Before, it called
-`end()` again on the mysql2 pool, which asks each connection it still
-lists to log out again. A connection that is closing already answers
-with "Can't add new command when connection is in closed state", and
-the callback logged that at `error`. This holds for
+once, with the promise of the first: no `end()`, no event and no log line
+(#172). Before, it called `end()` again on the mysql2 pool, which asks
+each connection it still lists to log out again. A connection that is
+closing already answers with "Can't add new command when connection is
+in closed state", and the callback logged that at `error`. This holds for
 `GaleraCluster.disconnect()` called twice too, which calls `disconnect()`
 of each pool. `connect()` clears the mark, so a `disconnect()` after it,
 also one during its check, closes as above. Each mysql2 pool is ended
@@ -168,12 +171,42 @@ ended until it makes its own, and a `disconnect()` while that `connect()`
 still asks the server for its version stops the `connect()` without
 ending that pool again.
 
-`pool.end` is callback-style and not awaited; the method returns before
+`pool.end` is callback-style and not awaited; the promise resolves before
 the mysql2 pool has actually flushed in-flight connections. Callers
 that need a hard guarantee of shutdown should subscribe to
 `'pool_disconnected'` or, better, drive shutdown through
 `GaleraCluster.disconnect()` which sequences pools and the hashing
 helper.
+
+### A reset that is out
+
+A failed query leaves its connection dirty, and its release resets it
+after the caller has the answer, see
+[the session of a connection](#the-session-of-a-connection). When the
+reset is answered, mysql2 forgets the prepared statements of the
+connection and closes each one. A close has no callback. On a connection
+that `end()` closed already, mysql2 makes each close an `'error'` event,
+and it gives a connection of its pool one listener for a single `'error'`
+only. Before 4.3.1-rc.2 a `disconnect()` between the release and the
+reply of its reset ended the process with an uncaughtException, "Can't
+add new command when connection is in closed state", once the connection
+held 2 or more statements (#193). Two changes close this:
+
+- `disconnect()` ends the mysql2 pool once no reset is out on its
+  connections, and after `resetTimeout` at the latest: each reset ends
+  within it, and one that starts meanwhile does not hold the end longer,
+  see `SessionState.resetsDone()`. The statements are closed on a
+  connection that is still open, and then it logs out. Until `end()`, the
+  pool works as one that `end()` closed: a request for a connection fails
+  with mysql2's `Pool is closed.` and is not sent, and a connection given
+  back stays out of the pool, so a call that waits for one does not get
+  it. `end()` fails that call with the same error.
+- Every connection of the mysql2 pool gets a lasting `'error'` listener
+  at the pool's `'connection'` event, which logs at `debug` with `nodeId`,
+  `pool`, `code` and the message. A command that waits gets its error
+  through its callback, so the listener only takes events no caller can
+  see, such as the close of a statement that the app holds on a
+  connection from `getConnection()` across `disconnect()`.
 
 ## `query()`
 

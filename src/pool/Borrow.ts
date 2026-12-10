@@ -17,6 +17,10 @@ export interface IBorrowPool {
     status: PoolStatus,
     // the mysql2 pool of the last connect(), nothing before the first
     mysqlPool: () => mysql.Pool | undefined,
+    // A disconnect() waits to end that pool until no reset is out, see Pool.disconnect().
+    // Meanwhile a request fails as one to an ended pool does, and a connection given back is
+    // left for end() to close
+    closing: () => boolean,
     // the error of a borrow before connect() created the mysql2 pool
     notConnected: () => Error
 }
@@ -284,6 +288,11 @@ export class Borrow {
             });
 
             const ask = () => {
+                // the error of mysql2 for a pool that end() closed, in the same way
+                if (this._pool.closing()) {
+                    const closed = new Error('Pool is closed.');
+                    return process.nextTick(() => callback(closed, undefined));
+                }
                 try {
                     mysqlPool.getConnection(callback);
                 } catch (thrown) {
@@ -417,6 +426,9 @@ export class Borrow {
      * @private
      */
     private _putBack(connection: PoolConnection): void {
+        // a request that waits in the queue of mysql2 must not get it: end() closes it, and
+        // fails the request as it did when it was called before the reset ended
+        if (this._pool.closing()) return;
         (this._releases.get(connection) ?? connection.release).call(connection);
     }
 

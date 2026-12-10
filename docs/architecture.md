@@ -140,8 +140,10 @@ performs four actions in order:
    cluster's own `redis.enabled` is true. A cluster without redis leaves
    the client alone, and logs no `Redis disconnected`.
 4. Iterates over every pool and calls `pool.disconnect()`, which in
-   turn calls the underlying `mysql2` `pool.end`.
-   It finishes by emitting the `disconnected` cluster event.
+   turn calls the underlying `mysql2` `pool.end`, after the last reset
+   that is out on a connection of the pool when there is one (#193).
+   It then emits the `disconnected` cluster event, and resolves once
+   every pool has called `pool.end`.
 
 ## Singletons
 

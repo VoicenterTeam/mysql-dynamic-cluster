@@ -86,6 +86,12 @@ export class Pool {
     // disconnect() while that connect() still asks the server for its version must not end
     // it again (#172)
     private _ended?: mysql.Pool;
+    // The mysql2 pool a disconnect() waits to end while a reset is out on one of its
+    // connections, see SessionState.resetsDone() (#193). Meanwhile it takes no connection and
+    // gets none back, as a closed pool of mysql2. Gone once end() was called
+    private _closing?: mysql.Pool;
+    // what the last disconnect() resolves with: once it called end() of the mysql2 pool
+    private _closed: Promise<void> = Promise.resolve();
     // the login that asks the server for its version, while it runs
     private _probe?: IServerProbe;
     private readonly _reaper: IdleConnectionReaper;
@@ -172,6 +178,7 @@ export class Pool {
             connectionLimit: this.connectionLimit,
             status: this._status,
             mysqlPool: () => this._pool,
+            closing: () => this._closing !== undefined && this._closing === this._pool,
             notConnected: () => this._notConnected()
         }, this._session, this._reaper, settings.probeIdle ?? 1000, settings.probeTimeout ?? 1000,
             this._logger);
@@ -307,6 +314,16 @@ export class Pool {
      */
     private _connectEvents() {
         this._pool.on("connection", (connection) => {
+            // mysql2 gives a connection of its pool one listener for a single 'error' only, and
+            // an 'error' event with no listener throws: in a handler of the socket, that is an
+            // uncaughtException. A command that waits gets its error through its callback, so
+            // an event here is one no caller can see, such as the close of a prepared statement
+            // that mysql2 sends on a connection end() closed already (#193)
+            connection.on('error', (error: any) => {
+                this._logger.debug("Pool " + this.name + ": an error no command was waiting " +
+                    "for, on a connection", { nodeId: this.id, pool: this.name,
+                    code: error?.code, error: error?.message });
+            });
             this._logger.debug("Open connection");
             this._emitToApp('connection', connection, this.id);
         })
@@ -355,10 +372,13 @@ export class Pool {
     /**
      * Close pool connection. A second call with no connect() in between does nothing: mysql2
      * ends its pool once, and an end() again asks the connections it is closing to log out
-     * again, which they answer with an error (#172)
+     * again, which they answer with an error (#172). The mysql2 pool is ended once no reset is
+     * out on one of its connections, within resetTimeout, see SessionState.resetsDone() (#193)
+     * @returns resolves once end() of the mysql2 pool was called. A second call returns what
+     * the first one did
      */
-    public disconnect() {
-        if (this._disconnected) return;
+    public disconnect(): Promise<void> {
+        if (this._disconnected) return this._closed;
         this._disconnected = true;
         this._logger.debug("closing pool in host: " + this.host);
         // a connect() that still asks the server must not open a pool after this
@@ -367,13 +387,25 @@ export class Pool {
         this._probe = undefined;
         this._check?.close();
         this._check = undefined;
+        this._closed = Promise.resolve();
         if (this._pool && this._pool !== this._ended) {
-            this._ended = this._pool;
-            this._pool.end((error) => {
-                if (error) {
-                    this._logger.error(error.message);
-                }
-            });
+            const pool = this._pool;
+            this._ended = pool;
+            const end = () => {
+                if (this._closing === pool) this._closing = undefined;
+                pool.end((error) => {
+                    if (error) {
+                        this._logger.error(error.message);
+                    }
+                });
+            };
+            // with no reset out, at once, as before
+            if (this._session.resetting) {
+                this._closing = pool;
+                this._closed = this._session.resetsDone().then(end);
+            } else {
+                end();
+            }
         }
         this.status.active = false;
         this.status.stopTimerCheck();
@@ -381,6 +413,7 @@ export class Pool {
         this._emitToApp('pool_disconnected', this.id);
 
         this._logger.info("pool named " + this.name + " closed");
+        return this._closed;
     }
 
     /**

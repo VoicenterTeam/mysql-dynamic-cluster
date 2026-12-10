@@ -54,6 +54,10 @@ const NO_BACKSLASH_ESCAPES = 512;
  */
 export class SessionState {
     private readonly _sessions = new WeakMap<object, ISession>();
+    // the resets out on connections of the pool, and the calls of resetsDone() that wait for
+    // the last of them to end, see _reset()
+    private _resetsOut = 0;
+    private readonly _resetsWaiting: (() => void)[] = [];
 
     /**
      * @param poolName name of the pool, for the log
@@ -72,6 +76,34 @@ export class SessionState {
         private readonly _resetAfterStatements: number,
         private readonly _logger: ILogger = Logger
     ) {}
+
+    // a reset is out on a connection of the pool, see resetsDone()
+    public get resetting(): boolean {
+        return this._resetsOut > 0;
+    }
+
+    /**
+     * Resolves once no reset is out on a connection of the pool, at once when none is, and
+     * after resetTimeout at the latest: each reset ends within resetTimeout, and a reset that
+     * starts meanwhile does not hold this longer. disconnect() waits for it before it ends the
+     * pool of mysql2 (#193). When a reset is answered, mysql2 forgets the prepared statements
+     * of the connection and closes each one. A close has no callback, so on a connection that
+     * end() closed already each one is an 'error' event
+     */
+    public resetsDone(): Promise<void> {
+        if (!this._resetsOut) return Promise.resolve();
+        return new Promise(resolve => {
+            const done = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(done, this._resetTimeout);
+            // the sockets of the resets keep the process alive while they run. This timer
+            // alone does not
+            timer.unref();
+            this._resetsWaiting.push(done);
+        });
+    }
 
     /**
      * The app takes the connection. The pool sees neither the USE nor the transaction it may
@@ -335,6 +367,7 @@ export class SessionState {
         connection: mysql.PoolConnection, session: ISession, done: (error?: any) => void
     ): void {
         let finished = false;
+        this._resetsOut++;
         const finish = (error?: any) => {
             if (finished) return;
             finished = true;
@@ -351,7 +384,13 @@ export class SessionState {
                 // mysql2 forgot its statements when the reset was answered, the server too
                 session.statements?.clear();
             }
-            done(error);
+            try {
+                done(error);
+            } finally {
+                // after done(): a connection the reset left clean is back in the pool, or
+                // still held, before a disconnect() that waits for this ends the pool
+                if (--this._resetsOut === 0) this._resetsWaiting.splice(0).forEach(go => go());
+            }
         };
         const timer = setTimeout(() => {
             // the connection counts as broken
