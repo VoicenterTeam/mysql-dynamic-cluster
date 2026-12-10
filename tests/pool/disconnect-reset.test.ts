@@ -342,19 +342,21 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
                 failedAt = Date.now();
                 return e;
             });
-            await Promise.all(failing.map(call => call.catch(() => undefined)));
+            // Each reset goes out as its call rejects, in the same tick: the first is the one
+            // refused after 200 ms, the second the one never answered
+            const rejected: number[] = [];
+            await Promise.all(failing.map(call => call.catch(() => rejected.push(Date.now()))));
             await until(() => node.app().filter(what => what === 'reset').length === 2);
             const logins = node.logins();
 
-            const started = Date.now();
             await cluster.disconnect();
-            const took = Date.now() - started;
+            const endedAt = Date.now();
 
             expect((await waiting)?.message).toBe('Pool is closed.');
-            // the slower path: the refused reset at 200 ms
-            expect(failedAt - started).toBeLessThan(AT_LEAST(200));
-            // the reset that is never answered holds the end for resetTimeout
-            expect(took).toBeGreaterThanOrEqual(AT_LEAST(RESET));
+            // the slower path: the refused reset, 200 ms after it went out
+            expect(failedAt - rejected[0]).toBeLessThan(AT_LEAST(200));
+            // the reset that is never answered holds the end for resetTimeout after it went out
+            expect(endedAt - rejected[1]).toBeGreaterThanOrEqual(AT_LEAST(RESET));
             expect(node.app()).not.toContain(OTHER);
             expect(node.logins()).toBe(logins);
         });
