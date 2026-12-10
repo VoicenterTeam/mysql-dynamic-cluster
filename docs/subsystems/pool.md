@@ -197,16 +197,23 @@ held 2 or more statements (#193). Two changes close this:
   within it, and one that starts meanwhile does not hold the end longer,
   see `SessionState.resetsDone()`. The statements are closed on a
   connection that is still open, and then it logs out. Until `end()`, the
-  pool works as one that `end()` closed: a request for a connection fails
-  with mysql2's `Pool is closed.` and is not sent, and a connection given
-  back stays out of the pool, so a call that waits for one does not get
-  it. `end()` fails that call with the same error.
+  pool works as one that `end()` closed. The calls that wait in the queue
+  of mysql2 fail at once with mysql2's `Pool is closed.`, as `end()` fails
+  them, so neither a connection that comes free nor one mysql2 opens after
+  a reset destroyed a connection reaches them. A new request for a
+  connection fails with the same error and is not sent. A connection given
+  back stays out of the pool, with no `'release'` event, and `end()`
+  closes it.
 - Every connection of the mysql2 pool gets a lasting `'error'` listener
   at the pool's `'connection'` event, which logs at `debug` with `nodeId`,
   `pool`, `code` and the message. A command that waits gets its error
   through its callback, so the listener only takes events no caller can
-  see, such as the close of a statement that the app holds on a
-  connection from `getConnection()` across `disconnect()`.
+  see. Two cases are left that the wait does not cover. A reset that
+  starts during the wait, such as the one of a connection the app gives
+  back then, and is answered after `end()`: its closes come on a closed
+  connection. And the closes of statements the app keeps on a connection
+  from `getConnection()` across `disconnect()`, see
+  [node-api.md](../node-api.md#the-reset-at-release).
 
 ## `query()`
 

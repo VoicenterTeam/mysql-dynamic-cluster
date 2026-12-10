@@ -347,6 +347,14 @@ hands out the same connection again: the object then belongs to that caller.
 Do not reset the connection yourself before you release it. It costs a second reset, and
 the cluster's reset follows anyway.
 
+A `disconnect()` of the cluster also closes the connections you hold. After that, a command
+you send with a callback fails with "Can't add new command when connection is in closed
+state". One with no callback, such as the stream form of `query()`, and the closes of the
+prepared statements mysql2 keeps on the connection, which it sends when it forgets them,
+make mysql2 emit an `'error'` event instead. Since 4.3.1-rc.2 a listener of the pool takes
+that event and logs it at `debug` (#193). Before, the second such event on a connection
+threw an uncaughtException.
+
 ```ts
 const { connection } = await cluster.getConnection();
 const db = connection.promise();

@@ -97,8 +97,9 @@ export class IdleConnectionReaper {
     }
 
     /**
-     * Stop the timers and forget every connection. Called by Pool.disconnect() after it
-     * asked mysql2 to log out of every connection of the pool
+     * Stop the timers and forget every connection. Called by Pool.disconnect(), after it
+     * asked mysql2 to log out of every connection of the pool, or before that when a reset is
+     * out, which end() waits for (#193)
      */
     stop(): void {
         if (this._timer !== null) {

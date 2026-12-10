@@ -374,8 +374,8 @@ export class Pool {
      * ends its pool once, and an end() again asks the connections it is closing to log out
      * again, which they answer with an error (#172). The mysql2 pool is ended once no reset is
      * out on one of its connections, within resetTimeout, see SessionState.resetsDone() (#193)
-     * @returns resolves once end() of the mysql2 pool was called. A second call returns what
-     * the first one did
+     * @returns resolves once end() of the mysql2 pool was called. A call that ends no pool,
+     * such as a second one, returns what the call before it did
      */
     public disconnect(): Promise<void> {
         if (this._disconnected) return this._closed;
@@ -387,7 +387,6 @@ export class Pool {
         this._probe = undefined;
         this._check?.close();
         this._check = undefined;
-        this._closed = Promise.resolve();
         if (this._pool && this._pool !== this._ended) {
             const pool = this._pool;
             this._ended = pool;
@@ -404,11 +403,20 @@ export class Pool {
                 this._closing = pool;
                 this._closed = this._session.resetsDone().then(end);
             } else {
+                this._closed = Promise.resolve();
                 end();
             }
         }
         this.status.active = false;
         this.status.stopTimerCheck();
+        // The requests that wait for a connection of a pool end() waits for fail now, as end()
+        // fails them, after the status stopped: passive health hears of none of them. A
+        // connection that comes free meanwhile, or one mysql2 opens for the next of them after
+        // a connection was destroyed, must not reach them
+        const queue = (this._closing as any)?._connectionQueue;
+        if (typeof queue?.shift === 'function' && typeof queue.push === 'function') {
+            this._failQueue(queue, () => new Error('Pool is closed.'));
+        }
         this._reaper.stop();
         this._emitToApp('pool_disconnected', this.id);
 

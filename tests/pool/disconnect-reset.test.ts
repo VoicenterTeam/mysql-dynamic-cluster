@@ -18,8 +18,8 @@ const AUTOCOMMIT = 2;
 const LONG = 600000;
 // resetTimeout of the pools here
 const RESET = 1000;
-// how long the node takes to answer a reset, in the mode 'is slow to answer the reset'
-const SLOW = 100;
+// how long a slow node takes to answer a reset
+const SLOW = 300;
 // A timer or a socket can fire a few ms early by the clock of the test, so a lower bound
 // leaves 10 ms. An upper bound is the least time of the slower path it rules out
 const AT_LEAST = (ms: number) => ms - 10;
@@ -77,14 +77,17 @@ const prepareOk = (statementId: number) => {
     };
 };
 
-// What a node does with a reset from the moment a test says so. Until then it answers at once
-type Mode = 'answers' | 'is slow to answer the reset' | 'ignores the reset';
+// How the node answers a reset: at once, never, or after some ms with OK or with an error
+type ResetReply = 'now' | 'never' | { okAfter: number } | { refuseAfter: number };
 
 interface INode {
     port: number,
-    become: (next: Mode) => void,
+    // how the node answers the next resets it gets, one entry each in the order they come.
+    // Every reset after them is answered at once
+    resets: (plan: ResetReply[]) => void,
     // what the connections of the pool got, in order. The check connection is left out
-    app: () => string[]
+    app: () => string[],
+    logins: () => number
 }
 
 const listen = async (): Promise<INode> => {
@@ -92,18 +95,26 @@ const listen = async (): Promise<INode> => {
     const sockets: any[] = [];
     const got: { id: number, what: string }[] = [];
     const checks = new Set<number>();
-    let statements = 0;
-    let mode: Mode = 'answers';
+    const seen = { statements: 0, logins: 0 };
+    let plan: ResetReply[] = [];
     closers.push(() => {
         sockets.forEach(connection => connection.stream.destroy());
         server.close();
     });
     server.on('connection', (connection: any) => {
         const id = sockets.push(connection);
-        const ok = () => {
-            connection.sequenceId = 1;
-            connection.writeOk({ serverStatus: AUTOCOMMIT });
+        // a reply that comes after the client closed the socket goes nowhere
+        const write = (send: () => void) => {
+            try {
+                connection.sequenceId = 1;
+                send();
+            } catch {
+                // the socket is gone
+            }
         };
+        const ok = () => write(() => connection.writeOk({ serverStatus: AUTOCOMMIT }));
+        const refuse = (code: number, message: string) =>
+            write(() => connection.writeError({ code, message }));
         connection.on('error', () => undefined);
         connection.serverHandshake({
             protocolVersion: 10,
@@ -112,7 +123,10 @@ const listen = async (): Promise<INode> => {
             statusFlags: AUTOCOMMIT,
             characterSet: 8,
             capabilityFlags: 0x00ffffff,
-            authCallback: (_params: object, done: (err: null) => void) => done(null)
+            authCallback: (_params: object, done: (err: null) => void) => {
+                seen.logins++;
+                done(null);
+            }
         });
         connection.on('packet', (packet: any, known: boolean, code: number) => {
             if (known) return;
@@ -125,27 +139,27 @@ const listen = async (): Promise<INode> => {
             }
             if (code !== COM_RESET_CONNECTION) return;
             got.push({ id, what: 'reset' });
-            if (mode === 'ignores the reset') return;
-            if (mode === 'is slow to answer the reset') return setTimeout(ok, SLOW);
-            ok();
+            const reply = plan.shift() ?? 'now';
+            if (reply === 'never') return;
+            if (reply === 'now') return ok();
+            if ('okAfter' in reply) return setTimeout(ok, reply.okAfter);
+            setTimeout(() => refuse(1047, 'Unknown command'), reply.refuseAfter);
         });
         const answer = (sql: string) => {
             got.push({ id, what: sql });
-            connection.sequenceId = 1;
             if (sql.startsWith('SHOW GLOBAL STATUS')) {
                 checks.add(id);
                 const columns = [column('Variable_name'), column('Value')];
-                return connection.writeTextResult(status, columns);
+                return write(() => connection.writeTextResult(status, columns));
             }
-            if (sql === FAIL) return connection.writeError({ code: 1213, message: 'Deadlock' });
+            if (sql === FAIL) return refuse(1213, 'Deadlock');
             ok();
         };
         connection.on('query', answer);
         connection.on('stmt_prepare', (sql: string) => {
             if (sql.startsWith('SET ')) return answer(sql);
             got.push({ id, what: 'prepare ' + sql });
-            connection.sequenceId = 1;
-            connection.writePacket(prepareOk(++statements));
+            write(() => connection.writePacket(prepareOk(++seen.statements)));
         });
         connection.on('stmt_execute', () => {
             got.push({ id, what: 'execute' });
@@ -159,8 +173,9 @@ const listen = async (): Promise<INode> => {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     return {
         port: (server._server.address() as AddressInfo).port,
-        become: (next: Mode) => { mode = next; },
-        app: () => got.filter(entry => !checks.has(entry.id)).map(entry => entry.what)
+        resets: (next: ResetReply[]) => { plan = [...next]; },
+        app: () => got.filter(entry => !checks.has(entry.id)).map(entry => entry.what),
+        logins: () => seen.logins
     };
 };
 
@@ -168,16 +183,16 @@ const clusters: any[] = [];
 afterEach(() => clusters.splice(0).forEach(cluster => cluster.disconnect()));
 afterEach(() => jest.restoreAllMocks());
 
-// One node with the id 1 on the database d, its pool with one connection: the next call gets
-// the connection the call before it had. The health check asks on a connection of its own,
-// and no check runs after the one of connect()
-const clusterOf = async (node: INode) => {
+// One node with the id 1 on the database d, its pool with one connection unless the test asks
+// for more: the next call gets the connection the call before it had. The health check asks
+// on a connection of its own, and no check runs after the one of connect()
+const clusterOf = async (node: INode, connectionLimit = 1) => {
     const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
     const cluster: any = createPoolCluster({
         clusterName: 'test',
         hosts: [{ host: '127.0.0.1', port: node.port, id: 1 }],
         defaultPoolSettings: {
-            user: 'u', password: 'p', database: 'd', flags: [], connectionLimit: 1,
+            user: 'u', password: 'p', database: 'd', flags: [], connectionLimit,
             healthCheck: { interval: LONG, passive: false },
             idleCheckInterval: LONG, queryTimeout: 2000, resetTimeout: RESET
         },
@@ -191,11 +206,15 @@ const clusterOf = async (node: INode) => {
     return { cluster, logger };
 };
 
+const query = (cluster: any, sql: string) => cluster.query(sql, undefined, { redis: false });
 const until = async (done: () => boolean) => {
     for (let waited = 0; waited < 5000 && !done(); waited += 5) {
         await new Promise(resolve => setTimeout(resolve, 5));
     }
 };
+// the debug lines of the lasting 'error' listener of the pool
+const unseenErrors = (logger: any) => logger.debug.mock.calls.filter(([message]: [string]) =>
+    message.includes('no command was waiting for'));
 
 // Two statements kept on the connection, then a call that fails and leaves it dirty. When
 // that call has its answer, the reset of its release is out: disconnect() is called right
@@ -203,7 +222,7 @@ const until = async (done: () => boolean) => {
 const disconnectDuringReset = async (cluster: any): Promise<number> => {
     await cluster.execute(FIRST, [1], { redis: false });
     await cluster.execute(SECOND, [2], { redis: false });
-    return cluster.query(FAIL, undefined, { redis: false }).then(
+    return query(cluster, FAIL).then(
         () => { throw new Error('the call should have failed'); },
         async () => {
             const started = Date.now();
@@ -220,7 +239,12 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
         async () => {
             const node = await listen();
             const { cluster, logger } = await clusterOf(node);
-            node.become('is slow to answer the reset');
+            node.resets([{ okAfter: SLOW }]);
+            // the pool events of the app. Events is one emitter for the process: the clusters
+            // of the rows before this one emit nothing any more
+            const events: string[] = [];
+            cluster.on('release', () => events.push('release'));
+            cluster.on('pool_disconnected', () => events.push('pool_disconnected'));
 
             const took = await disconnectDuringReset(cluster);
             await until(() => node.app().includes('quit'));
@@ -236,13 +260,18 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
             // the failed call is the only error line: end() logged no failed logout
             expect(logger.error.mock.calls.map(([message]: [string]) => message))
                 .toEqual([expect.stringContaining('Deadlock')]);
+            expect(unseenErrors(logger)).toEqual([]);
+            // the connection the reset left clean is not put back into a pool that is closing,
+            // as into one end() closed: no release after pool_disconnected
+            expect(events.slice(events.indexOf('pool_disconnected')))
+                .toEqual(['pool_disconnected']);
         });
 
     it('that is never answered: the pool ends once the reset ran out of resetTimeout',
         async () => {
             const node = await listen();
             const { cluster } = await clusterOf(node);
-            node.become('ignores the reset');
+            node.resets(['never']);
 
             const took = await disconnectDuringReset(cluster);
 
@@ -253,38 +282,118 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
             expect(node.app()).toEqual([...prepared, 'reset']);
         });
 
-    it('a query meanwhile fails as one to an ended pool, and is not sent', async () => {
+    it('a query meanwhile fails as one to an ended pool, also with a free connection, ' +
+        'and is not sent', async () => {
         const node = await listen();
-        const { cluster } = await clusterOf(node);
-        node.become('is slow to answer the reset');
+        // two connections: one in its reset, the other free
+        const { cluster } = await clusterOf(node, 2);
+        await Promise.all([query(cluster, OTHER), query(cluster, OTHER)]);
+        const [from, logins] = [node.app().length, node.logins()];
+        node.resets([{ okAfter: SLOW }]);
 
         let during: Promise<any> | undefined;
-        const disconnecting = cluster.query(FAIL, undefined, { redis: false }).catch(() => {
+        await query(cluster, FAIL).catch(() => {
             const closing = cluster.disconnect();
-            during = cluster.query(OTHER, undefined, { redis: false }).catch((e: any) => e);
+            during = query(cluster, OTHER).catch((e: any) => e);
             return closing;
         });
-        await disconnecting;
 
         expect((await during)?.message).toBe('Pool is closed.');
+        await until(() => node.app().filter(what => what === 'quit').length === 2);
+        expect(node.app().slice(from)).toEqual([FAIL, 'reset', 'quit', 'quit']);
+        expect(node.logins()).toBe(logins);
+    });
+
+    it('a call that waits for the connection fails at once, not after the reset', async () => {
+        const node = await listen();
+        const { cluster } = await clusterOf(node);
+        node.resets([{ okAfter: SLOW }]);
+
+        // the pool has one connection: the second call waits in the queue of mysql2
+        const first = query(cluster, FAIL);
+        let failedAt = 0;
+        const waiting = query(cluster, OTHER).catch((e: any) => {
+            failedAt = Date.now();
+            return e;
+        });
+        let started = 0;
+        await first.catch(() => {
+            started = Date.now();
+            return cluster.disconnect();
+        });
+
+        expect((await waiting)?.message).toBe('Pool is closed.');
+        // the slower path: failed by end(), once the reset was answered
+        expect(failedAt - started).toBeLessThan(AT_LEAST(SLOW));
         await until(() => node.app().includes('quit'));
         expect(node.app()).toEqual([FAIL, 'reset', 'quit']);
     });
 
-    it('a call that waits for the connection does not get it after the reset', async () => {
+    it('a call that waits gets no new connection when a connection in its reset is destroyed',
+        async () => {
+            const node = await listen();
+            // both connections are in their resets and a third call waits. The node refuses
+            // the first reset, so mysql2 would open a new connection for the waiting call
+            const { cluster } = await clusterOf(node, 2);
+            node.resets([{ refuseAfter: 200 }, 'never']);
+            const failing = [query(cluster, FAIL), query(cluster, FAIL)];
+            let failedAt = 0;
+            const waiting = query(cluster, OTHER).catch((e: any) => {
+                failedAt = Date.now();
+                return e;
+            });
+            await Promise.all(failing.map(call => call.catch(() => undefined)));
+            await until(() => node.app().filter(what => what === 'reset').length === 2);
+            const logins = node.logins();
+
+            const started = Date.now();
+            await cluster.disconnect();
+            const took = Date.now() - started;
+
+            expect((await waiting)?.message).toBe('Pool is closed.');
+            // the slower path: the refused reset at 200 ms
+            expect(failedAt - started).toBeLessThan(AT_LEAST(200));
+            // the reset that is never answered holds the end for resetTimeout
+            expect(took).toBeGreaterThanOrEqual(AT_LEAST(RESET));
+            expect(node.app()).not.toContain(OTHER);
+            expect(node.logins()).toBe(logins);
+        });
+
+    it('a reset that starts meanwhile and outlasts resetTimeout: its closes are logged, ' +
+        'not thrown', async () => {
         const node = await listen();
-        const { cluster } = await clusterOf(node);
-        node.become('is slow to answer the reset');
+        const { cluster, logger } = await clusterOf(node, 2);
+        // a connection the app holds, with two statements of its own
+        const { connection } = await cluster.getConnection();
+        for (const [sql, value] of [[FIRST, 1], [SECOND, 2]] as const) {
+            await new Promise((resolve, reject) => connection.execute(sql, [value],
+                (error: any, result: any) => error ? reject(error) : resolve(result)));
+        }
+        // the reset of the other connection holds the end for resetTimeout. The reset of the
+        // app's connection starts 300 ms after disconnect() and is answered 850 ms later,
+        // after end()
+        node.resets(['never', { okAfter: 850 }]);
 
-        // the pool has one connection: the second call waits in the queue of mysql2
-        const first = cluster.query(FAIL, undefined, { redis: false });
-        const waiting = cluster.query(OTHER, undefined, { redis: false }).catch((e: any) => e);
-        await first.catch(() => cluster.disconnect());
+        let started = 0;
+        const closing = query(cluster, FAIL).catch(() => {
+            started = Date.now();
+            return cluster.disconnect();
+        });
+        await new Promise(resolve => setTimeout(resolve, 300));
+        connection.release();
+        await closing;
+        const took = Date.now() - started;
+        await until(() => unseenErrors(logger).length === 2);
 
-        // end() fails it, as it did when end() came before the reset ended
-        expect((await waiting)?.message).toBe('Pool is closed.');
-        await until(() => node.app().includes('quit'));
-        expect(node.app()).toEqual([FAIL, 'reset', 'quit']);
+        expect(took).toBeGreaterThanOrEqual(AT_LEAST(RESET));
+        // the slower path: held until the reset that started meanwhile was answered
+        expect(took).toBeLessThan(AT_LEAST(300 + 850));
+        // the two closes mysql2 sends at the reply, on a connection end() closed
+        expect(unseenErrors(logger)).toHaveLength(2);
+        expect(unseenErrors(logger)[0][1]).toEqual(expect.objectContaining({
+            pool: expect.any(String), nodeId: 1,
+            error: "Can't add new command when connection is in closed state"
+        }));
     });
 
     it('with no reset out: ends the pool at once', async () => {
@@ -319,10 +428,8 @@ describe('an error no command waits for, on a connection of the pool (#193)', ()
         // connection each close is an 'error' event: two in a row
         expect(() => connection.unprepare(FIRST)).not.toThrow();
 
-        const lines = logger.debug.mock.calls.filter(([message]: [string]) =>
-            message.includes('no command was waiting for'));
-        expect(lines).toHaveLength(2);
-        expect(lines[0][1]).toEqual(expect.objectContaining({
+        expect(unseenErrors(logger)).toHaveLength(2);
+        expect(unseenErrors(logger)[0][1]).toEqual(expect.objectContaining({
             pool: expect.any(String), nodeId: 1,
             error: "Can't add new command when connection is in closed state"
         }));

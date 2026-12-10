@@ -165,11 +165,13 @@ Tears the cluster down in this order:
 3. `this._clusterHashing?.stop()` halts the hashing refresh timer.
 4. `Redis.disconnect()` closes the shared Redis client, only when this
    cluster enabled redis (`redis.enabled` true).
-5. `pool.disconnect()` on every pool (synchronously kicked off via
-   `forEach`).
+5. `pool.disconnect()` on every pool.
 6. Emits `'disconnected'`.
-
-The method is `async` but does not await pool disconnects.
+7. Since 4.3.1-rc.2, awaits the pools: it resolves once each pool has
+   called `end()` of its mysql2 pool. A pool with a reset out on one of
+   its connections waits for it first, within `resetTimeout`, see
+   [pool.md](pool.md#a-reset-that-is-out) (#193). With no reset out it
+   resolves at once.
 
 ## `on(event, callback)`
 
@@ -891,7 +893,7 @@ names the mode and `execute()`. Always: there is no setting.
 | `connected: boolean` | [`connected`](../../src/cluster/GaleraCluster.ts) | Flipped to `true` by the first successful pool connect; reset to `false` by `disconnect()`. |
 | `pools: Pool[]` (getter) | [`pools`](../../src/cluster/GaleraCluster.ts) | Tagged `@internal`. Used by `ClusterHashing`, `ServiceNames`, and the test harness; not meant for consumers. Apps use the node API below instead. |
 | `connect(): Promise<void>` | [`connect`](../../src/cluster/GaleraCluster.ts) | Resolves on the first pool that comes up; rejects on the first failure before any success. Resolves at once without hosts. A second call without `disconnect()` settles with the cluster. |
-| `disconnect(): Promise<void>` | [`disconnect`](../../src/cluster/GaleraCluster.ts) | Synchronous in practice — does not await pool disconnects. |
+| `disconnect(): Promise<void>` | [`disconnect`](../../src/cluster/GaleraCluster.ts) | Resolves once each pool has called `end()` of its mysql2 pool: at once with no reset out, within `resetTimeout` with one (#193). |
 | `on(event, callback)` | [`on`](../../src/cluster/GaleraCluster.ts) | Pass-through to the shared `Events` emitter. |
 | `query<T>(sql, values?, queryOptions?)` | [`query`](../../src/cluster/GaleraCluster.ts) | The full routing pipeline described above. |
 | `execute<T>(sql, values?, queryOptions?)` | [`execute`](../../src/cluster/GaleraCluster.ts) | Since 4.0.0. `query()` with the option `execute`: values bound by the server. No Redis. |

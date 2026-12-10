@@ -431,9 +431,10 @@ export class SessionState {
 
     /**
      * Close the statement mysql2 keeps for a text: COM_STMT_CLOSE, which gets no reply. It
-     * does nothing when mysql2 keeps none. A connection that takes no command any more makes
-     * mysql2 emit an error with no listener here, which throws: the USE or the statement that
-     * follows fails the same way, and fails the call
+     * does nothing when mysql2 keeps none. On a connection that takes no command any more
+     * mysql2 emits an error, which the lasting listener of the pool takes (#193); a mysql2
+     * that throws it is caught here. The USE or the statement that follows fails the same way,
+     * and fails the call
      * @private
      */
     private static _unprepare(connection: mysql.PoolConnection, sql: string): void {
