@@ -106,7 +106,10 @@ the timezone and a NUL. The cached rows hold each `DATETIME`, `DATE` and
 `TIMESTAMP` as the Date that timezone read, so a cluster in another
 timezone with the same `keyPrefix`, or the same app before it set one,
 must not get them. A cluster without one hashes the text alone, so its
-keys are the ones of before. Since 4.3.1-rc.3 (#196). The pool's `set`,
+keys are the ones of before. The timezone goes in as written, not as an
+offset: two processes with `'local'` in different `TZ` still share their
+entries, as two without the setting do, and `'Z'` and `'+00:00'` have keys
+of their own. Since 4.3.1-rc.3 (#196). The pool's `set`,
 the fresh `get` and the stale `get` of `query()` all use it.
 
 ## Write path

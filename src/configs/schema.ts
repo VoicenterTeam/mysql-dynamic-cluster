@@ -41,8 +41,9 @@ const limitMs = z.number().min(1).max(LONGEST_TIMER);
 const checkCount = z.number().int().min(1);
 // The timezones mysql2 takes without a warning (its own test, lib/connection_config.js), with
 // the hours and minutes of a clock. mysql2 takes any other one with a warning only, and sends
-// and reads Dates in UTC then. It takes '+99:99' without one, and a DATETIME then reads back as
-// an Invalid Date. A leading space stands for +, as a + in a connection URL becomes one
+// and reads Dates in UTC then. It takes '+99:99' without one, and a DATETIME then reads back
+// wrong: shifted through query(), an Invalid Date through execute() and for a DATE. A leading
+// space stands for +, as a + in a connection URL becomes one
 const TIMEZONE = /^(?:local|Z|[ +-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
 // Any key may be left out. No defaults in the schema: it must never add the block, since a

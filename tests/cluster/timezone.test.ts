@@ -292,10 +292,13 @@ describe('the Redis cache of a cluster with a timezone', () => {
 
     const connected = async (zone: string | undefined) => {
         const node = await listen();
+        // redisFactor: an entry stays fresh for 1000 times the time its query took, so it is
+        // still fresh for every call of the row
         const cluster: any = createPoolCluster({
             ...base({
                 ...(zone === undefined ? {} : { timezone: zone }),
-                healthCheck: { interval: LONG, passive: false }
+                healthCheck: { interval: LONG, passive: false },
+                redisFactor: 1000
             }, { port: node.port }),
             useClusterHashing: false,
             redis: { enabled: true },
