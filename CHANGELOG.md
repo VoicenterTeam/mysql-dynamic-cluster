@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`defaultPoolSettings.timezone`, the timezone in which Dates are sent and read** (#196). It takes the values mysql2 takes without a warning: `'local'`, `'Z'`, `'+HH:MM'` or `'-HH:MM'`. It reaches every connection to a node: the mysql2 pool, the login that reads the server version and the connection of the health check, so `execute()` and a connection of `getConnection()` have it. It also reaches the values `query()` writes into its text, which the package formats itself. A setting that reached only the connections would still have written those in local time. Any other value, such as `'UTC'`, fails `createPoolCluster`, where mysql2 would print a warning and use UTC. It is one per cluster: `query()` writes its text once, before it picks a node, so a host with `timezone` fails `createPoolCluster`. Left out, mysql2's `'local'` applies, as before. Asked by vc-dal (its #213), for apps whose own mysql2 pool sets `timezone: 'Z'`.
+
 ## 4.3.1-rc.2 (2026-12-10)
 
 ### Fixed

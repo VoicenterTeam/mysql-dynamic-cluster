@@ -3,7 +3,9 @@
  */
 
 import { IParsedSettings, IUserSettings } from "../types/SettingsInterfaces";
-import { IDefaultPoolSettings, IUserPoolSettings } from "../types/PoolSettingsInterfaces";
+import {
+    IDefaultPoolSettings, IMixedPoolSettings, IUserPoolSettings
+} from "../types/PoolSettingsInterfaces";
 import { fillHealthCheck, parseSettings } from "../configs/schema";
 
 // The two keys of the legacy check. A node that has a healthCheck block ignores them
@@ -58,8 +60,8 @@ export class Settings {
      * the result is a copy, so hosts share nothing with the defaults or with each other
      * @private
      */
-    private static _mix(defaults: IDefaultPoolSettings, own: IUserPoolSettings): IUserPoolSettings {
-        const mixed: IUserPoolSettings = {
+    private static _mix(defaults: IDefaultPoolSettings, own: IUserPoolSettings): IMixedPoolSettings {
+        const mixed: IMixedPoolSettings = {
             // flags of a host replace the default ones:
             // added to them, a host could not undo a "-FLAG"
             ...defaults,

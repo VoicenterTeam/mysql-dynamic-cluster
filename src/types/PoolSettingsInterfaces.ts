@@ -77,7 +77,11 @@ interface IPoolSettings {
 export interface IDefaultUserPoolSettings extends IPoolSettings {
     user: string,
     password: string,
-    database: string
+    database: string,
+    // The timezone of every connection, and of the values query() writes into its text:
+    // 'local', 'Z', '+HH:MM' or '-HH:MM'. One per cluster, a host may not set it. Left out:
+    // mysql2's 'local'
+    timezone?: string
 }
 
 export interface IUserPoolSettings extends IPoolSettings {
@@ -85,6 +89,12 @@ export interface IUserPoolSettings extends IPoolSettings {
     name?: string,
     host: string,
     redisExpire?: number
+}
+
+// A host after Settings.mixSettings: its own keys over the default pool settings, with the
+// timezone of the cluster
+export interface IMixedPoolSettings extends IUserPoolSettings {
+    timezone?: string
 }
 
 export interface IDefaultPoolSettings extends IPoolSettings {
@@ -104,5 +114,6 @@ export interface IDefaultPoolSettings extends IPoolSettings {
     redisFactor: number,
     minConnections: number,
     idleTimeout: number,
-    idleCheckInterval: number
+    idleCheckInterval: number,
+    timezone?: string
 }

@@ -6,7 +6,9 @@ import { Redis , Cluster } from 'ioredis';
 import { ILogger, ILoggerSettings } from './LoggerInterfaces'
 import { IClusterHashingSettings, IDefaultClusterHashingSettings } from "./ClusterHashingInterfaces";
 import { IDefaultRedisSettings, IRedisSettings } from "./RedisInterfaces";
-import { IDefaultPoolSettings, IDefaultUserPoolSettings, IUserPoolSettings } from "./PoolSettingsInterfaces";
+import {
+    IDefaultPoolSettings, IDefaultUserPoolSettings, IMixedPoolSettings, IUserPoolSettings
+} from "./PoolSettingsInterfaces";
 import {
     IDefaultMetricsSettings, IDefaultServiceMetricsSettings, IMetricsSettings,
     IServiceMetricsSettings
@@ -46,5 +48,5 @@ export interface IDefaultSettings extends ISettings {
 // pool settings
 export interface IParsedSettings extends IDefaultSettings {
     clusterName: string,
-    hosts: IUserPoolSettings[]
+    hosts: IMixedPoolSettings[]
 }

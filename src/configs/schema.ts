@@ -39,6 +39,10 @@ const waitMs = z.number().min(100).max(LONGEST_TIMER);
 const limitMs = z.number().min(1).max(LONGEST_TIMER);
 // how many checks in a row
 const checkCount = z.number().int().min(1);
+// The timezones mysql2 takes without a warning, its own test (lib/connection_config.js). It
+// takes any other one with a warning only, and sends and reads Dates in UTC then. A leading
+// space stands for +, as a + in a connection URL becomes one
+const TIMEZONE = /^(?:local|Z|[ +-]\d\d:\d\d)$/;
 
 // Any key may be left out. No defaults in the schema: it must never add the block, since a
 // node without one keeps the legacy check
@@ -132,7 +136,13 @@ const defaultPoolSettings = z.strictObject({
     slowQueryTime: poolFields.slowQueryTime.default(1),
     redisFactor: poolFields.redisFactor.default(1),
     // no default: left out, the pool picks them from its server (src/pool/ServerFlags.ts)
-    flags: poolFields.flags.optional()
+    flags: poolFields.flags.optional(),
+    // The timezone of every connection and of the values query() writes into its text. Not a
+    // pool field: query() writes the text once, before it picks a node, so it is one per
+    // cluster. No default: left out, mysql2's 'local'
+    timezone: z.string().regex(TIMEZONE, {
+        error: "Invalid timezone: expected 'local', 'Z', '+HH:MM' or '-HH:MM'"
+    }).optional()
 });
 
 // A host overrides any pool setting. What it leaves out comes from defaultPoolSettings
@@ -140,7 +150,9 @@ const host = z.strictObject({
     ...poolFields,
     id: z.number(),
     name: z.string(),
-    redisExpire: z.number()
+    redisExpire: z.number(),
+    // one per cluster, see defaultPoolSettings
+    timezone: z.never({ error: "timezone is one per cluster: set it in defaultPoolSettings" })
 }).partial().extend({
     host: z.string().min(1)
 });

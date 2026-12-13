@@ -13,7 +13,7 @@ import {
     QueryValues
 } from "../types/PoolInterfaces";
 import Events from "../utils/Events";
-import { IHealthCheck, IUserPoolSettings } from "../types/PoolSettingsInterfaces";
+import { IHealthCheck, IMixedPoolSettings } from "../types/PoolSettingsInterfaces";
 import { QueryTimer } from "../utils/QueryTimer";
 import { IOperationMetricOptions } from "../types/MetricsInterfaces";
 import Redis from "../Redis/Redis";
@@ -73,6 +73,9 @@ export class Pool {
     private readonly _redisFactor: number;
     private readonly _redisExpire: number;
     private readonly _flags?: string | string[];
+    // mysql2's timezone of every connection to this node, the one of the cluster. Left out
+    // of the options when not set, so mysql2 keeps its 'local'
+    private readonly _timezone?: string;
     // the statements of execute() mysql2 keeps per connection, see SessionState.executed()
     private readonly _maxPreparedStatements: number;
 
@@ -129,7 +132,7 @@ export class Pool {
      * logger, and the name of Metrics.init
      */
     constructor(
-        settings: IUserPoolSettings,
+        settings: IMixedPoolSettings,
         clusterName: string,
         context: IClusterContext = { logger: Logger }
     ) {
@@ -153,6 +156,7 @@ export class Pool {
         this._redisFactor = settings.redisFactor;
         this._redisExpire = settings.redisExpire;
         this._flags = settings.flags;
+        this._timezone = settings.timezone;
 
         this.connectionLimit = settings.connectionLimit;
         // a Pool built without the settings schema still keeps its statements, probes its
@@ -246,7 +250,8 @@ export class Pool {
             port: this.port,
             user: this._user,
             password: this._password,
-            database: this._database
+            database: this._database,
+            ...(this._timezone !== undefined ? { timezone: this._timezone } : {})
         };
     }
 

@@ -51,6 +51,7 @@ Base configuration applied to every host in `hosts`.
 | `slowQueryTime` | `number` (s) | `1` |
 | `redisFactor` | `number` | `1` |
 | `flags` | `string` or `string[]` | not set: picked per node, see [below](#flags) |
+| `timezone` | `'local'`, `'Z'`, `'+HH:MM'` or `'-HH:MM'`. One per cluster: a host may not set it. See [below](#timezone) | not set: mysql2's `'local'` |
 
 Default `validators`:
 
@@ -114,6 +115,24 @@ defaultPoolSettings: {
 ```
 
 `flags` on a host replaces the default ones for that node, it is not added to them: `flags: []` on a host on a newer server gives that node mysql2's defaults again. This differs from `validators` and `loadFactors`, which are added.
+
+### `timezone`
+
+The timezone in which Dates are sent and read. Since 4.3.1-rc.3 (#196).
+
+```js
+defaultPoolSettings: {
+    timezone: 'Z'
+}
+```
+
+- A Date in the values goes out as its wall time in that timezone. A `DATETIME` or `TIMESTAMP` column comes back as the Date of its wall time in that timezone. With `'Z'`, `new Date('2026-01-01T00:00:00Z')` goes out as `'2026-01-01 00:00:00.000'`, and the `DATETIME` `2026-01-01 00:00:00` comes back as that Date.
+- It reaches every connection the package opens: the mysql2 pool, the login that reads the server version and the connection of the health check. A connection of `getConnection()` has it too, in `connection.config.timezone`. `execute()` sends its values bound, and mysql2 writes them in the timezone of the connection.
+- It also reaches the values `query()` writes into its text itself, see [subsystems/cluster.md](subsystems/cluster.md#6-sql-formatting).
+- The values are the ones mysql2 takes without a warning: `'local'`, `'Z'`, or an offset `'+HH:MM'` or `'-HH:MM'`. A leading space stands for `+` too, as a `+` in a URL becomes one. Any other value, such as `'UTC'`, `'z'` or `'Asia/Jerusalem'`, fails `createPoolCluster`. mysql2 itself would print a warning and use UTC.
+- Left out, mysql2's `'local'`: the timezone of the process, from its `TZ`. An app that does not set it sees no change.
+- One per cluster, in `defaultPoolSettings` only. `query()` writes its text once, before it picks a node, and a retry sends that text to the next node, so every node must read it the same way. A host with `timezone` fails `createPoolCluster` with "timezone is one per cluster: set it in defaultPoolSettings".
+- It is mysql2's option, on the client. It does not set the `time_zone` of the session on the server: `NOW()`, and the conversion the server does for a `TIMESTAMP` column, keep the server's own.
 
 ### `healthCheck`
 
@@ -311,7 +330,7 @@ Each named value goes through sql-escaper's `escape` (the function mysql2 export
 
 ## `hosts`
 
-One entry per Galera node. `host` is required. Every key of `defaultPoolSettings` may be repeated here to override it for that node.
+One entry per Galera node. `host` is required. Every key of `defaultPoolSettings` but `timezone` may be repeated here to override it for that node.
 
 | key | type | notes |
 |---|---|---|
@@ -319,7 +338,7 @@ One entry per Galera node. `host` is required. Every key of `defaultPoolSettings
 | `id` | `number` | assigned by the cluster when left out or `0`. A `0` stays `0` only on the first host without an id of its own, and only when no host has another id. When it is replaced, the cluster logs a `warn` with the host, the port and the id the node got. Use a whole number above `0` that no other host has, and at most 127 with `useClusterHashing`: the hashing database keeps the id in a signed `TINYINT`. Since 4.1.1 the cluster logs a `warn` for a host whose id is negative, not an integer, the id of another host too, or above 127 with `useClusterHashing`, and keeps the id as it is. That covers an id the cluster gave, which the line names as the id the host got. A host gets one `warn` at most: for a `0` it replaced with such an id, both are in one line |
 | `name` | `string` | `host:port` when left out |
 | `redisExpire` | `number` (s) | cache TTL for queries served by this node |
-| any `defaultPoolSettings` key | as above | overrides the default for this node. `healthCheck` is mixed key by key, see [above](#on-defaultpoolsettings-and-on-a-host) |
+| any `defaultPoolSettings` key but `timezone` | as above | overrides the default for this node. `healthCheck` is mixed key by key, see [above](#on-defaultpoolsettings-and-on-a-host). `timezone` is one per cluster: a host with it is refused, see [above](#timezone) |
 
 ## `serviceMetrics`
 

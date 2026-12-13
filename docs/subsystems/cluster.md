@@ -292,17 +292,23 @@ only. `valuesInText` is `sql !== originalSql`: whether the formatting
 wrote a value into the text.
 `_formatSQL`:
 
-- Array `values` → sql-escaper's `format(sql, values)` (positional `?`).
+- Array `values` → sql-escaper's `format(sql, values, false, timezone)` (positional `?`).
 - String `values` → same `format()` call.
 - Object `values` → `:paramName` substitution in one pass: `_namedPlaceholders()`
   reads the text as sql-escaper reads it for a `?`, and each `:name` in code
   gets the value when the object has the key as its own property,
   otherwise the placeholder stays verbatim. The value goes through
-  sql-escaper's `escape(value, true)`, so a plain object becomes the string
+  sql-escaper's `escape(value, true, timezone)`, so a plain object becomes the string
   `'[object Object]'`, not SQL. Always: there is no `escapeNamedValues`
   setting or query option to leave the value as text, as 3.2.2 did. A
   `mysql2.raw()` value, or
   any object with a `toSqlString` function, is still written as SQL.
+
+`timezone` is `defaultPoolSettings.timezone`, the one every connection of the cluster has, so
+a Date in the text is written as mysql2 writes it on those connections. Left out, it is
+undefined, and sql-escaper writes a Date in the timezone of the process, as before. Since
+4.3.1-rc.3 (#196). Before, the text always had the local time, see
+[configuration.md](../configuration.md#timezone).
 
 What `_formatSQL` throws, such as the error of a `toSqlString()` of a
 value, is recorded as a failed query, and the call rejects with that error.

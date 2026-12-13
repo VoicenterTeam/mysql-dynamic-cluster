@@ -54,6 +54,8 @@ export class GaleraCluster {
     private readonly _serviceNames: ServiceNames;
     private readonly _errorRetryCount: number; // retry count after query error
     private readonly _useRedis: boolean;
+    // the timezone of the Dates query() writes into its text, the one every connection has
+    private readonly _timezone?: string;
 
     private readonly _clusterName: string;
     private readonly _nullServiceName: string = "mdc"
@@ -113,6 +115,7 @@ export class GaleraCluster {
         this._clusterName = config.current.clusterName
         this._errorRetryCount = config.current.errorRetryCount
         this._useRedis = config.current.redis.enabled
+        this._timezone = config.current.defaultPoolSettings.timezone
         const poolIds: number[] = this._sortPoolIds(config.current.hosts);
         // the hosts whose id the cluster gave, and those of them that wrote 0
         const given: boolean[] = [];
@@ -898,7 +901,8 @@ export class GaleraCluster {
 
     /**
      * Mix together values and sql string. Every value is escaped, those of an object too.
-     * sql-escaper's format() and escape() with the arguments of mysql2's, see the import
+     * sql-escaper's format() and escape() with the arguments of mysql2's, see the import, and
+     * the timezone of the connections, as mysql2 passes its own
      * @param sql MySQL query
      * @param values values to mix with sql
      * @private
@@ -906,9 +910,9 @@ export class GaleraCluster {
     private _formatSQL(sql: string, values: QueryValues): string {
         if (values) {
             if (Array.isArray(values)) {
-                return formatValues(sql, values);
+                return formatValues(sql, values, false, this._timezone);
             } else if (typeof values === 'string') {
-                return formatValues(sql, values);
+                return formatValues(sql, values, false, this._timezone);
             } else {
                 // one pass over the sql: a value that holds :name itself is not replaced again.
                 // A :name in quotes or backticks stays as it is: query() refused it before
@@ -917,7 +921,8 @@ export class GaleraCluster {
                 for (const found of GaleraCluster._namedPlaceholders(sql, values)) {
                     if (found.quoted) continue;
                     // true: a plain object becomes a quoted string, not `key` = value pairs
-                    text += sql.slice(last, found.start) + escapeValue(values[found.key], true);
+                    text += sql.slice(last, found.start) +
+                        escapeValue(values[found.key], true, this._timezone);
                     last = found.end;
                 }
                 return text + sql.slice(last);
