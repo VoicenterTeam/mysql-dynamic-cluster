@@ -17,6 +17,7 @@ import { IHealthCheck, IMixedPoolSettings } from "../types/PoolSettingsInterface
 import { QueryTimer } from "../utils/QueryTimer";
 import { IOperationMetricOptions } from "../types/MetricsInterfaces";
 import Redis from "../Redis/Redis";
+import { cacheKey } from "../utils/CacheKey";
 import { IRedisData } from "../types/RedisInterfaces";
 import { IdleConnectionReaper, IIdlePing } from './IdleConnectionReaper';
 import { CheckConnection } from './CheckConnection';
@@ -578,7 +579,8 @@ export class Pool {
                             data: result,
                             expired: redisExpired
                         }
-                        Redis.set(sql, JSON.stringify(redisData), queryOptions.redisExpire);
+                        Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData),
+                            queryOptions.redisExpire);
                     }
 
                     resolve(result);

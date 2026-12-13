@@ -66,8 +66,8 @@ calls on each pool. The steps:
    `connect()` reject without opening a pool, and a query that reaches
    the pool during this step is rejected with `POOL_NOT_CONNECTED`.
    Then build the underlying mysql2 pool via `mysql.createPool({ host, port,
-   user, password, database, connectionLimit })`, plus `flags` from the
-   settings or from that decision
+   user, password, database, connectionLimit })`, plus `timezone` when the
+   cluster has one, and `flags` from the settings or from that decision
    ([src/pool/Pool.ts](../../src/pool/Pool.ts)). For a node with a
    `healthCheck` block, set up its
    [check connection](#the-check-connection) with the same options and
@@ -353,9 +353,11 @@ successful result is serialised into an `IRedisData`:
   — a payload-level soft TTL the consumer can check independently of
   the Redis key TTL.
 
-`Redis.set(sql, JSON.stringify(redisData), queryOptions.redisExpire)`
+`Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData), queryOptions.redisExpire)`
 writes the entry with the key-level TTL set to `redisExpire`
-seconds. The cache key is the raw SQL string. A bound statement never gets
+seconds. The cache key is the raw SQL string, with the timezone of the
+cluster in front when it has one, see
+[redis-cache.md](redis-cache.md#key-derivation). A bound statement never gets
 here: the cluster turns `redis` off for `execute`.
 
 ### Error handling before 3.2.2

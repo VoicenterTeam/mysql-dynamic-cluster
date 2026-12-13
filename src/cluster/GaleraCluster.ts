@@ -23,6 +23,7 @@ import { mayTryNextNode } from "./QueryRetry";
 import Metrics from "../metrics/Metrics";
 import Events from "../utils/Events";
 import Redis from "../Redis/Redis";
+import { cacheKey } from "../utils/CacheKey";
 import { IUserPoolSettings } from "../types/PoolSettingsInterfaces";
 import { QueryTimer } from "../utils/QueryTimer";
 import ServiceNames from "../utils/ServiceNames";
@@ -619,7 +620,7 @@ export class GaleraCluster {
             stopIfAborted();
             // no pool passed the validator: serve cached data, even expired, as when every pool fails
             if (queryOptions.redis && !queryOptions.redisRefreshCache) {
-                const redisResult = await Redis.get(formatted);
+                const redisResult = await Redis.get(cacheKey(formatted, this._timezone));
                 // or while Redis was read
                 stopIfAborted();
                 if (redisResult) {
@@ -662,7 +663,7 @@ export class GaleraCluster {
             const clusterName = this._context?.clusterName;
             redisLatency.start();
 
-            const redisResult = await Redis.get(sql);
+            const redisResult = await Redis.get(cacheKey(sql, this._timezone));
 
             redisLatency.end();
 

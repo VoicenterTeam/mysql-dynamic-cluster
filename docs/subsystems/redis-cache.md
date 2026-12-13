@@ -99,6 +99,16 @@ bindings therefore hash to different keys and produce independent cache
 entries — `SELECT * FROM t WHERE id = 1` and
 `SELECT * FROM t WHERE id = 2` do not share storage.
 
+A cluster with a [`timezone`](../configuration.md#timezone) puts it in
+front of that text before the hash, through `cacheKey(text, timezone)` in
+[src/utils/CacheKey.ts](../../src/utils/CacheKey.ts): a NUL, `timezone `,
+the timezone and a NUL. The cached rows hold each `DATETIME`, `DATE` and
+`TIMESTAMP` as the Date that timezone read, so a cluster in another
+timezone with the same `keyPrefix`, or the same app before it set one,
+must not get them. A cluster without one hashes the text alone, so its
+keys are the ones of before. Since 4.3.1-rc.3 (#196). The pool's `set`,
+the fresh `get` and the stale `get` of `query()` all use it.
+
 ## Write path
 
 `query()` in [src/pool/Pool.ts](../../src/pool/Pool.ts).
@@ -114,7 +124,8 @@ if (queryOptions.redis) {
         data: result,
         expired: redisExpired,
     };
-    Redis.set(sql, JSON.stringify(redisData), queryOptions.redisExpire);
+    Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData),
+        queryOptions.redisExpire);
 }
 ```
 
@@ -153,7 +164,7 @@ Before entering the pool retry loop, `GaleraCluster.query` performs:
 1. Skip the cache entirely when `queryOptions.redisRefreshCache` is
    set, even if `queryOptions.redis` is true
    ([src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts), `query`).
-2. Otherwise time a `Redis.get(sql)` call. Its duration is recorded as
+2. Otherwise time a `Redis.get(cacheKey(sql, this._timezone))` call. Its duration is recorded as
    `mysql_dynamic_cluster.cache.lookup.duration` with the result `hit`,
    `expired` or `miss`
    ([src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts)).

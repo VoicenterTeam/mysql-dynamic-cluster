@@ -39,10 +39,11 @@ const waitMs = z.number().min(100).max(LONGEST_TIMER);
 const limitMs = z.number().min(1).max(LONGEST_TIMER);
 // how many checks in a row
 const checkCount = z.number().int().min(1);
-// The timezones mysql2 takes without a warning, its own test (lib/connection_config.js). It
-// takes any other one with a warning only, and sends and reads Dates in UTC then. A leading
-// space stands for +, as a + in a connection URL becomes one
-const TIMEZONE = /^(?:local|Z|[ +-]\d\d:\d\d)$/;
+// The timezones mysql2 takes without a warning (its own test, lib/connection_config.js), with
+// the hours and minutes of a clock. mysql2 takes any other one with a warning only, and sends
+// and reads Dates in UTC then. It takes '+99:99' without one, and a DATETIME then reads back as
+// an Invalid Date. A leading space stands for +, as a + in a connection URL becomes one
+const TIMEZONE = /^(?:local|Z|[ +-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
 // Any key may be left out. No defaults in the schema: it must never add the block, since a
 // node without one keeps the legacy check
@@ -141,8 +142,9 @@ const defaultPoolSettings = z.strictObject({
     // pool field: query() writes the text once, before it picks a node, so it is one per
     // cluster. No default: left out, mysql2's 'local'
     timezone: z.string().regex(TIMEZONE, {
-        error: "Invalid timezone: expected 'local', 'Z', '+HH:MM' or '-HH:MM'"
-    }).optional()
+        error: "Invalid timezone: expected 'local', 'Z', '+HH:MM' or '-HH:MM', HH 00 to 23 " +
+            "and MM 00 to 59"
+    }).transform(zone => zone.startsWith(' ') ? '+' + zone.slice(1) : zone).optional()
 });
 
 // A host overrides any pool setting. What it leaves out comes from defaultPoolSettings

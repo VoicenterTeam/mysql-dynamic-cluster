@@ -2,12 +2,15 @@ import mysql from 'mysql2';
 import { AddressInfo } from 'net';
 import { createPoolCluster } from '../../index';
 import { Settings } from '../../src/utils/Settings';
+import { cacheKey } from '../../src/utils/CacheKey';
 
 // The timezone setting (#196). The first part is the settings schema. The second is the
 // cluster of createPoolCluster with the real mysql2 against mysql2's own server class on the
 // loopback interface: the options every connection gets, the text query() sends with a Date
-// in its values, and the Date a DATETIME column reads back as. The offsets are not the one of
-// the process, whatever it is, so each row tells the setting from mysql2's 'local'
+// in its values, and the Date a DATETIME column reads back as. The third is the Redis cache,
+// with a client of the app that keeps its entries in a Map. A row with one offset cannot tell
+// the setting from mysql2's 'local' in a process at that offset, such as 'Z' in UTC: the
+// three offsets below are apart, so at any offset of the process two of them can
 jest.setTimeout(20000);
 
 const LONG = 600000;
@@ -23,13 +26,18 @@ const base = (defaults: object = {}, host: object = {}): any => ({
 });
 
 describe('the timezone setting', () => {
-    it.each(['local', 'Z', '+02:00', '-05:30', ' 02:00'])('takes %j and gives it to every host', zone => {
+    it.each([
+        ['local', 'local'], ['Z', 'Z'], ['+02:00', '+02:00'], ['-05:30', '-05:30'],
+        ['+23:59', '+23:59'], ['-00:00', '-00:00'],
+        // a + in a connection URL becomes a space: the hosts get the +, as mysql2 keeps it
+        [' 02:00', '+02:00']
+    ])('takes %j and gives %j to every host', (zone, given) => {
         const settings = base({ timezone: zone });
         settings.hosts.push({ host: '127.0.0.2' });
 
         const hosts = Settings.mixSettings(settings).hosts;
 
-        expect(hosts.map(host => host.timezone)).toEqual([zone, zone]);
+        expect(hosts.map(host => host.timezone)).toEqual([given, given]);
     });
 
     it('left out, no host has one', () => {
@@ -41,14 +49,17 @@ describe('the timezone setting', () => {
             .toBeUndefined();
     });
 
-    // the ones mysql2 takes with a warning only, and then sends and reads Dates in UTC
-    it.each(['UTC', 'z', 'Asia/Jerusalem', '+2:00', '02:00', '+0200', '+02:00 ', 'local ', ''])(
-        'refuses %j', zone => {
-            expect(() => Settings.mixSettings(base({ timezone: zone }))).toThrow(
-                "Invalid timezone: expected 'local', 'Z', '+HH:MM' or '-HH:MM'\n" +
-                '  → at defaultPoolSettings.timezone'
-            );
-        });
+    // the ones mysql2 takes with a warning only, and then sends and reads Dates in UTC, and
+    // those past the hours and minutes of a clock, with which a DATETIME reads back invalid
+    it.each([
+        'UTC', 'z', 'Asia/Jerusalem', '+2:00', '02:00', '+0200', '+02:00 ', 'local ', '',
+        '+24:00', '+05:60', '+99:99'
+    ])('refuses %j', zone => {
+        expect(() => Settings.mixSettings(base({ timezone: zone }))).toThrow(
+            "Invalid timezone: expected 'local', 'Z', '+HH:MM' or '-HH:MM', HH 00 to 23 and " +
+            'MM 00 to 59\n  → at defaultPoolSettings.timezone'
+        );
+    });
 
     it.each([5, null])('refuses %j, not a string', zone => {
         expect(() => Settings.mixSettings(base({ timezone: zone })))
@@ -63,6 +74,12 @@ describe('the timezone setting', () => {
         expect(() => Settings.mixSettings(base(defaults, host))).toThrow(
             'timezone is one per cluster: set it in defaultPoolSettings\n  → at hosts[0].timezone'
         );
+    });
+
+    it('a host with timezone: undefined does not set one, and keeps the one of the cluster', () => {
+        const hosts = Settings.mixSettings(base({ timezone: 'Z' }, { timezone: undefined })).hosts;
+
+        expect(hosts[0].timezone).toBe('Z');
     });
 
     it('an invalid one fails createPoolCluster', () => {
@@ -241,5 +258,104 @@ describe.each(CASES)('a cluster with timezone %j', (zone, text, read) => {
 
         expect(rows[0].d).toBeInstanceOf(Date);
         expect(rows[0].d.toISOString()).toBe(read);
+    });
+});
+
+// A Redis client of the app: createPoolCluster looks at the name of its constructor. It is
+// ready at once and keeps what it is given in a Map
+class Redis {
+    entries = new Map<string, string>();
+    on(event: string, listener: () => void) {
+        if (event === 'ready') listener();
+    }
+    async get(key: string): Promise<string | null> {
+        return this.entries.get(key) ?? null;
+    }
+    async set(key: string, value: string): Promise<string> {
+        this.entries.set(key, value);
+        return 'OK';
+    }
+    disconnect() {
+        return undefined;
+    }
+}
+
+// The rows of a query are cached with each DATETIME as the Date the timezone of the cluster read
+// (#196): a cluster in another timezone, with the same name and so the same keys before, does
+// not get them. Each cluster has the same name, and one client of the app holds every entry
+describe('the Redis cache of a cluster with a timezone', () => {
+    const redis = new Redis();
+    const made: any[] = [];
+    afterAll(async () => {
+        for (const cluster of made) await cluster.disconnect();
+    });
+
+    const connected = async (zone: string | undefined) => {
+        const node = await listen();
+        const cluster: any = createPoolCluster({
+            ...base({
+                ...(zone === undefined ? {} : { timezone: zone }),
+                healthCheck: { interval: LONG, passive: false }
+            }, { port: node.port }),
+            useClusterHashing: false,
+            redis: { enabled: true },
+            redisInstant: redis,
+            logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+        });
+        made.push(cluster);
+        await cluster.connect();
+        await cluster.ready;
+        return { cluster, node };
+    };
+    // run with the pool replaced by one no check finds valid, so query() serves stale data.
+    // The real one comes back after, for disconnect()
+    const withNoValidPool = async <T>(cluster: any, run: () => Promise<T>): Promise<T> => {
+        const real = cluster.pools.splice(0, cluster.pools.length,
+            { id: 1, status: { isValid: false, loadScore: 0 }, query: jest.fn() });
+        try {
+            return await run();
+        } finally {
+            cluster.pools.splice(0, cluster.pools.length, ...real);
+        }
+    };
+    // the instant of the DATETIME: a Date from the node, its JSON string from Redis
+    const cached = async (cluster: any) => {
+        const rows = await cluster.query('SELECT d', undefined, { redis: true });
+        return rows[0].d instanceof Date ? rows[0].d.toISOString() : rows[0].d;
+    };
+
+    it('serves a cluster in that timezone, fresh and stale, and no cluster in another', async () => {
+        const plus2 = await connected('+02:00');
+        expect(await cached(plus2.cluster)).toBe('2025-12-31T22:00:00.000Z');
+        expect(await cached(plus2.cluster)).toBe('2025-12-31T22:00:00.000Z');
+        // the second came from Redis
+        expect(plus2.node.got).toEqual(['SELECT d']);
+        expect(redis.entries.size).toBe(1);
+
+        // a cluster without one, as the app was before it set one, asks its node
+        const local = await connected(undefined);
+        expect(await cached(local.cluster)).toBe(LOCAL_READ);
+        expect(local.node.got).toEqual(['SELECT d']);
+        // a cluster in another timezone too
+        const minus5 = await connected('-05:30');
+        expect(await cached(minus5.cluster)).toBe('2026-01-01T05:30:00.000Z');
+        expect(minus5.node.got).toEqual(['SELECT d']);
+        expect(redis.entries.size).toBe(3);
+
+        // with no valid pool, each gets the stale data of its own timezone
+        for (const [cluster, read] of [
+            [plus2.cluster, '2025-12-31T22:00:00.000Z'], [local.cluster, LOCAL_READ],
+            [minus5.cluster, '2026-01-01T05:30:00.000Z']
+        ]) {
+            expect(await withNoValidPool(cluster, () => cached(cluster))).toBe(read);
+        }
+    });
+
+    it('keys a cluster without one by the text alone, as before', () => {
+        expect(cacheKey('SELECT d')).toBe('SELECT d');
+        expect(cacheKey('SELECT d', undefined)).toBe('SELECT d');
+        expect(new Set(['Z', '+02:00', '-05:30', 'local'].map(zone => cacheKey('SELECT d', zone))).size)
+            .toBe(4);
+        expect(cacheKey('SELECT d', 'Z')).not.toBe('SELECT d');
     });
 });

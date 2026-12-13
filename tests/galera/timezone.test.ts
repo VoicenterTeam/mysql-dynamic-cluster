@@ -3,9 +3,10 @@ import { createPoolCluster } from '../../index';
 import { cleanUp, describeRig, logger, readEnv, rootTo, untilEveryNode } from './support';
 
 // The timezone setting (#196) on the three-node Galera rig (tests/rig/galera.sh), MySQL 8.0.42.
-// Skipped unless MDC_TEST_GALERA is set. Run it with TZ=Asia/Jerusalem as well: in a process
-// whose offset is 0, a cluster without the setting writes and reads as 'Z' does. Each node gets
-// a cluster of its own, with the setting and without it
+// Skipped unless MDC_TEST_GALERA is set. Each node gets a cluster of its own per setting. In a
+// process whose offset is 0, as on this machine, 'Z' writes and reads as a cluster without the
+// setting does: -05:30 is the offset of no process here, so its rows tell the setting from
+// 'local' anywhere. Run it with TZ=Asia/Jerusalem as well, where 'Z' does too
 const LONG = 600000;
 const TABLE = 'tz_196';
 const D = new Date('2026-01-01T00:00:00Z');
@@ -20,10 +21,12 @@ const LOCAL_READ = new Date(2026, 0, 1, 0, 0, 0).toISOString();
 // [the setting, the text of D, what '2026-01-01 00:00:00' reads back as]
 const ZONES: [string | undefined, string, string][] = [
     ['Z', '2026-01-01 00:00:00.000', '2026-01-01T00:00:00.000Z'],
+    ['-05:30', '2025-12-31 18:30:00.000', '2026-01-01T05:30:00.000Z'],
     [undefined, LOCAL_TEXT, LOCAL_READ]
 ];
-const CASES = [1, 2, 3].flatMap(node => ZONES.map(([zone, text, read]) =>
-    [node, zone, text, read] as [number, string | undefined, string, string]));
+// [the node, the setting, the text of D, the read, the index of the setting]
+const CASES = [1, 2, 3].flatMap(node => ZONES.map(([zone, text, read], index) =>
+    [node, zone, text, read, index] as [number, string | undefined, string, string, number]));
 
 describeRig('the timezone setting on MySQL 8.0.42', () => {
     let env: Record<string, string>;
@@ -47,11 +50,11 @@ describeRig('the timezone setting on MySQL 8.0.42', () => {
         await cleanUp(() => root.query(`DROP TABLE IF EXISTS ${TABLE}`), () => root.end());
     });
 
-    describe.each(CASES)('node %d, timezone %j', (node, zone, text, read) => {
+    describe.each(CASES)('node %d, timezone %j', (node, zone, text, read, index) => {
         let cluster: any;
         let options: any[];
-        // a row of this case: 10 per node, 1 more without the setting
-        const id = node * 10 + (zone === undefined ? 1 : 0);
+        // a row of this case: 10 per node, one more per setting
+        const id = node * 10 + index;
 
         // No flags: the pool logs in once to read the version. A healthCheck block: the checks
         // have a connection of their own
