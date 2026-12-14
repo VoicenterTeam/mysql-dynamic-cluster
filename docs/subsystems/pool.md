@@ -529,7 +529,8 @@ every other command of the pool. `query()` and
   while unknown, to refuse values written into the text. Since 4.3.1-rc.5,
   `sqlModeKnown(connection)` says whether it is known, for the `DO 0` of a
   `withConnection()` statement (#202). Inside a transaction of `multiStatementQuery()` only the
-  `COMMIT` or `ROLLBACK` sets it, as for the dirty rule.
+  `COMMIT` or `ROLLBACK` sets it, as for the dirty rule, and an error
+  reply makes it unknown until the reset at the release.
 - **The time limit of a command.** Since 4.0.0 (#120). `send()` sends the
   statement of `query()` and `execute()`, the `USE` and the `DO 0` before
   it, and `START TRANSACTION`, the statements, `COMMIT` and `ROLLBACK` of

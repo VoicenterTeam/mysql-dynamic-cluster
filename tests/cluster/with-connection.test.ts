@@ -886,7 +886,7 @@ describe('the round trips of a call (#202)', () => {
         });
 
     it('mysql2 throws at the send of that DO 0: the query rejects with the throw, sent false, ' +
-        'the statements behind it still go, no other node', async () => {
+        'a later statement of fn still goes, no other node', async () => {
         const { cluster, n1, n2 } = await twoNodes();
         const thrown = new TypeError('mysql2 refused it');
         cluster.pools[0]._pool.once('acquire', (acquired: any) => {

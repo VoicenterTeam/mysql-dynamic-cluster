@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **`withConnection()`: an error reply makes the `sql_mode` unknown, so values in the text are not sent under a `NO_BACKSLASH_ESCAPES` that `fn` set unseen** (#202). mysql2 passes on only the error of a batch of `MULTI_STATEMENTS`, so the header of a `SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'` before the failed statement was never read. Since 4.3.1-rc.4 (#199) the next `conn.query()` with values in its text was then written with backslash escapes that the server no longer reads, so a value could end its string. Now the next such query asks the mode with `DO 0` first, and is refused with `MDC_UNSAFE_SQL_MODE`. `query()` was not exposed: an error makes the connection dirty, and the reset at its next borrow forgets the mode. Found in the review of #203.
+- **`withConnection()`: an error reply makes the `sql_mode` unknown, so values in the text are not sent under a `NO_BACKSLASH_ESCAPES` that `fn` set unseen** (#202). mysql2 passes on only the error of a batch of `MULTI_STATEMENTS`, so the header of a `SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'` before the failed statement was never read. Since 4.3.1-rc.4 (#199) the next `conn.query()` with values in its text was then written with backslash escapes that the server no longer reads, so a value could end its string. Now the next such query asks the mode with `DO 0` first, and is refused with `MDC_UNSAFE_SQL_MODE`. `query()` was not exposed: an error makes the connection dirty, and the reset at its release forgets the mode. Found in the review of #203.
 
 ## 4.3.1-rc.4 (2026-12-14)
 
