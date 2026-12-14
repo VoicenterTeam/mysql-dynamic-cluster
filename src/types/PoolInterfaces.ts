@@ -131,3 +131,49 @@ export interface IServiceNodeMap {
     ServiceID: number,
     NodeID: number
 }
+
+// Options of GaleraCluster.withConnection
+export interface IWithConnectionOptions {
+    // Ends the call when it aborts: the call rejects with the reason of the signal as it is,
+    // and no other node is tried. A connection the call holds then is destroyed
+    signal?: AbortSignal,
+    // Run fn again on the next node after its first statement got 1047, not ready. Default
+    // true. False: the 1047 goes to fn as any other error of a statement
+    retryNotReady?: boolean,
+    // How many nodes the call may try, as for query(). Default errorRetryCount
+    maxRetry?: number,
+    // The time limit of each statement of fn in ms, and of the USE and DO 0 before fn. Default
+    // queryTimeout. 0 means none
+    timeout?: number,
+    // the database the connection is on when fn gets it. Default the one of the pool
+    database?: string,
+    // pin the call to a node through cluster hashing, as for query()
+    serviceId?: number,
+    serviceName?: string
+}
+
+// The connection GaleraCluster.withConnection lends to its fn, for the time fn runs. Each
+// statement resolves with the result alone, as query() and execute() of the cluster do
+export interface ILentConnection {
+    // the node the connection belongs to
+    readonly nodeId: number,
+    // A statement with its values written into the text, as query() of the cluster writes them
+    query<T extends QueryResult>(sql: string, values?: QueryValues): Promise<T>,
+    // A statement with its values bound by the server, as execute() of the cluster binds them.
+    // The values go to mysql2 as they are
+    execute<T extends QueryResult>(sql: string, values: unknown[]): Promise<T>
+}
+
+// How one Pool.withConnection() call went, for the node loop of the cluster. The caller hands
+// in an empty object and the pool fills it. `sent` is true once a statement of fn was handed to
+// the connection. `aborted` as for query()
+export interface ILentOutcome extends IQueryOutcome {
+    // fn was called: the borrow passed
+    ran?: boolean,
+    // The 1047 the first statement of fn got while nothing else was sent, under retryNotReady.
+    // The call rejects with it, and fn may run again on the next node
+    notReady?: unknown,
+    // the call rejects with what fn threw or rejected with itself, not with an error of a
+    // statement: nothing is written on it
+    own?: boolean
+}

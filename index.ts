@@ -5,7 +5,9 @@ import {
     IClusterConnection, IGetConnectionOptions, INodeCheckError, INodeInfo, INodePoolStats,
     INodeReadyResult
 } from './src/types/NodeInterfaces';
-import { IQueryTiming, QueryStep } from './src/types/PoolInterfaces';
+import {
+    IQueryTiming, QueryStep, ILentConnection, IWithConnectionOptions
+} from './src/types/PoolInterfaces';
 import { IQueryError, INodeError } from './src/types/QueryErrorInterfaces';
 import { IClusterContext } from './src/types/ClusterContextInterfaces';
 import Logger from "./src/utils/Logger";
@@ -77,4 +79,6 @@ export {
     INodeReadyResult,
     INodeCheckError
 };
-export type { IQueryTiming, QueryStep, IQueryError, INodeError };
+export type {
+    IQueryTiming, QueryStep, IQueryError, INodeError, ILentConnection, IWithConnectionOptions
+};

@@ -5,7 +5,7 @@
 import { IUserSettings } from "../types/SettingsInterfaces";
 import {
     IAttemptTiming, IQueryOptions, IQueryOutcome, IQueryTiming, QueryValues, ClusterEvent,
-    QueryResult, QueryStep
+    QueryResult, QueryStep, ILentConnection, ILentOutcome, IWithConnectionOptions
 } from '../types/PoolInterfaces'
 import Logger from "../utils/Logger";
 import { ILogger } from "../types/LoggerInterfaces";
@@ -1313,6 +1313,181 @@ export class GaleraCluster {
             loadScore: pool.status.loadScore,
             ...GaleraCluster._withCheckError(pool.checkError)
         }));
+    }
+
+    /**
+     * Run fn with one connection of one node, and give the connection back once fn settled.
+     * The statements fn sends through it run on that one connection, one session, so a
+     * procedure's OUT parameter can be read with a SELECT after its CALL. The node is chosen as
+     * for query(), and the node loop is its own: a node is left for the next one only when its
+     * borrow failed before anything was sent, other than a refused login, or when the first
+     * statement of fn got 1047 under retryNotReady. fn then runs again from the start. Never
+     * after fn sent anything else, threw, or sent a statement mysql2 refused. See
+     * docs/node-api.md
+     * @param fn gets the connection, see ILentConnection. The call settles with what it
+     * settles with
+     * @param options signal, retryNotReady, maxRetry, timeout per statement, database and the
+     * service, see IWithConnectionOptions
+     */
+    public async withConnection<T>(
+        fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
+    ): Promise<T> {
+        const queryTimer = new QueryTimer();
+        queryTimer.start();
+        options = { maxRetry: this._errorRetryCount, ...options };
+        // One metric record per call, whatever way it ends. No sql: fn sends what it likes.
+        // A falsy error is a failure too
+        const record = (failed: boolean, error?: unknown) => {
+            queryTimer.end();
+            Metrics.recordQuery(queryTimer.get(), {
+                ...(failed ? { error: error || {} } : { source: 'pool' as const }),
+                database: options.database,
+                serviceName: options.serviceId
+                    ? options.serviceName ?? String(options.serviceId)
+                    : undefined,
+                clusterName: this._context?.clusterName,
+                serverAttributes: this._context?.serverAttributes
+            });
+        };
+        // a call refused before any node: sent false, as for query()
+        const refuse = (error: Error): never => {
+            Object.assign(error, { sent: false });
+            record(true, error);
+            throw error;
+        };
+        if (typeof fn !== 'function') refuse(new TypeError("withConnection: fn must be a function"));
+        // null stands for no signal, as undefined does
+        const signal = options.signal ?? undefined;
+        if (signal !== undefined && !GaleraCluster._isAbortSignal(signal)) {
+            refuse(new TypeError("withConnection: options.signal must be an AbortSignal"));
+        }
+        options.signal = signal;
+        if (options.timeout < 0) {
+            refuse(new TypeError("withConnection: options.timeout must not be negative"));
+        }
+        const stopIfAborted = () => {
+            if (!signal?.aborted) return;
+            const reason = abortReason(signal);
+            record(true, reason);
+            throw reason;
+        };
+        stopIfAborted();
+
+        let serviceId = options.serviceId;
+        let pools: Pool[];
+        let retryCount: number;
+        try {
+            if (!serviceId && options.serviceName) {
+                serviceId = await this._serviceNames.getID(options.serviceName);
+                options.serviceId = serviceId;
+            }
+            if (!serviceId) {
+                options.serviceId = 0;
+                options.serviceName = `${this._clusterName}_${this._nullServiceName}`;
+            }
+            pools = await this._getActivePools(serviceId);
+            retryCount = this._maxRetryCount(options.maxRetry, pools.length);
+        } catch (e) {
+            stopIfAborted();
+            if (e?.code === 'MDC_NO_NODE_AVAILABLE') Object.assign(e, { sent: false });
+            record(true, e);
+            throw e;
+        }
+        stopIfAborted();
+
+        // the values of a query() of fn, written as query() writes them
+        const format = (sql: string, values?: QueryValues) => this._lentText(sql, values);
+        // the error of each node tried, in the order they were tried
+        const errors: INodeError[] = [];
+        let aborted: { reason: unknown } | undefined;
+        // the call rejects with what fn threw itself: nothing is written on it
+        let own = false;
+        let tried = 0;
+        for (let i = 0; i < pools.length && tried < retryCount; i++) {
+            const pool = pools[i];
+            // as in query(): a retry asks only a node that is still valid (#151)
+            if (tried > 0 && !pool.status.isValid) {
+                this._logger.debug(`withConnection skips pool ${pool.name}: it is no longer valid`);
+                continue;
+            }
+            if (tried > 0) this._logger.debug("Retrying withConnection...");
+            tried++;
+            const outcome: ILentOutcome = {};
+            let result: T;
+            try {
+                result = await pool.withConnection(fn, options, outcome, format);
+            } catch (e) {
+                if (outcome.aborted) {
+                    aborted = { reason: e };
+                    this._logger.debug(`withConnection in pool ${pool.name} was aborted`);
+                } else if (outcome.own) {
+                    own = true;
+                    errors.push({ nodeId: pool.id, error: e });
+                    this._logger.debug(`The fn of withConnection rejected in pool ${pool.name}`);
+                } else {
+                    errors.push({ nodeId: pool.id, error: GaleraCluster._fromNode(e, pool.id) });
+                    this._logger.error(`withConnection failed in pool ${pool.name}: ` +
+                        GaleraCluster._failureText(e));
+                }
+                // Once fn ran, only the 1047 of its first statement can let it run again on
+                // the next node. Before, the error of the borrow decides, as for query()
+                if (outcome.ran && outcome.notReady === undefined) break;
+                const decides = outcome.ran ? outcome.notReady : e;
+                if (!mayTryNextNode(decides, outcome, options)) break;
+                continue;
+            }
+            // fn ran on this node: a failure from here on must not run it again
+            if (options.serviceId && this._clusterHashing.connected) {
+                try {
+                    await this._clusterHashing?.updateNodeForService(options.serviceId, pool.id);
+                } catch (error) {
+                    this._logger.warn("withConnection passed in pool " + pool.name + ", but the " +
+                        "hashing table was not updated: " + (error?.message || error),
+                        { nodeId: pool.id, serviceId: options.serviceId });
+                }
+            }
+            record(false);
+            return result;
+        }
+
+        // the signal aborted in a node, or before the next one was asked
+        if (aborted) {
+            record(true, aborted.reason);
+            throw aborted.reason;
+        }
+        stopIfAborted();
+        // the error of the node tried last, with the nodes tried before it, as for query()
+        const { error } = errors.pop();
+        if (!own) GaleraCluster._listEarlier(error, errors);
+        record(true, error);
+        throw error;
+    }
+
+    /**
+     * The text of a query() of the fn of withConnection(), with its values written as query()
+     * writes them: the timezone of the cluster, and the refusals of a :name in quotes or
+     * backticks and of values in a comment a server can skip, each with its code. Whether the
+     * values changed the text, for the refusal under NO_BACKSLASH_ESCAPES. What it throws is
+     * the error of the statement
+     * @param sql MySQL query
+     * @param values the values of the statement
+     * @private
+     */
+    private _lentText(sql: string, values?: QueryValues): { sql: string, valuesInText: boolean } {
+        if (values && typeof values !== 'string' && !Array.isArray(values)) {
+            const quoted = GaleraCluster._namedPlaceholders(sql, values).find(found => found.quoted);
+            if (quoted) {
+                throw Object.assign(new Error(`query: the placeholder :${quoted.key} is ` +
+                    `inside quotes or backticks. Write it bare, as = :${quoted.key}`),
+                    { code: 'MDC_QUOTED_PLACEHOLDER' });
+            }
+        }
+        const formatted = this._formatSQL(sql, values);
+        const unsafeComment = GaleraCluster._unsafeComment(sql, formatted);
+        if (unsafeComment) {
+            throw Object.assign(new Error(unsafeComment), { code: 'MDC_UNSAFE_COMMENT_VALUE' });
+        }
+        return { sql: formatted, valuesInText: formatted !== sql };
     }
 }
 

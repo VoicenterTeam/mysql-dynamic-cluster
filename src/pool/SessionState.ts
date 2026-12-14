@@ -459,4 +459,17 @@ export class SessionState {
             .map(part => part.serverStatus)
             .filter((status): status is number => typeof status === 'number');
     }
+
+    /**
+     * A statement of the fn of withConnection() went out on the connection. The pool sees
+     * neither the user variables, temporary tables and transaction it can leave nor a USE, so
+     * the connection is dirty, on no known database: its release resets it, and the next
+     * statement of the pool sends USE first. Unlike lend(), the sql_mode bit and the texts of
+     * execute stay: the replies of fn go on setting them, and fn may run execute again
+     */
+    public used(connection: mysql.PoolConnection): void {
+        const session = this._session(connection);
+        session.dirty = true;
+        session.database = undefined;
+    }
 }

@@ -10,7 +10,7 @@ import { PoolStatus } from './PoolStatus'
 import Metrics from "../metrics/Metrics";
 import {
     IAbortOutcome, IAttemptTiming, ICheckOutcome, IQueryOptions, IQueryOutcome, QueryResult,
-    QueryValues
+    QueryValues, ILentConnection, ILentOutcome, IWithConnectionOptions
 } from "../types/PoolInterfaces";
 import Events from "../utils/Events";
 import { IHealthCheck, IMixedPoolSettings } from "../types/PoolSettingsInterfaces";
@@ -24,7 +24,7 @@ import { CheckConnection } from './CheckConnection';
 import { flagsForServer, IServerGreeting, IServerProbe, probeServer } from './ServerFlags';
 import { Reply, SessionState } from './SessionState';
 import { Borrow } from './Borrow';
-import { abortReason, isBroken, timeoutError, whenAborted } from '../utils/Abort';
+import { abortReason, isBroken, NOT_READY, timeoutError, whenAborted } from '../utils/Abort';
 import { LONGEST_TIMER } from '../configs/schema';
 
 // At most one warn line per pool in this time about the idle connections its ping closed
@@ -1068,4 +1068,297 @@ export class Pool {
             }
         };
     }
+
+    /**
+     * One attempt of withConnection() of the cluster: take a connection as query() does, lend
+     * it to fn as an ILentConnection, and give it back once fn settled. The borrow gets the
+     * connection on `database` and asks its sql_mode when it is unknown, as for a query() with
+     * values in its text: fn may send one. Between the statements of fn nothing is sent, so the
+     * user variables and a transaction of fn stay until it settles.
+     * Each statement goes through SessionState.send() with `timeout`, and its reply through
+     * observe(). Its error carries `nodeId`, and `sent`: true once it was handed to mysql2.
+     * Passive health hears of it as of an error of query(). After the first statement the
+     * session is dirty, so the release resets it. An error that leaves the connection unusable,
+     * a timeout or packets out of order destroy it at once, and a 1047 destroys it at the
+     * release. Rejects with the error of the borrow, `sent: false`, with what fn rejected with,
+     * as it is, or with the 1047 of the first statement of fn under retryNotReady. An abort
+     * while fn runs settles at once with the reason: the connection is destroyed, and the
+     * statements out reject with the reason. One operation record per attempt
+     * @param options the options of the call, see IWithConnectionOptions
+     * @param outcome filled with how far the attempt got, see ILentOutcome
+     * @param format writes the values of a query() of fn into its text, as query() of the
+     * cluster does, or throws why it does not
+     */
+    public withConnection<T>(
+        fn: (conn: ILentConnection) => Promise<T>, options: IWithConnectionOptions,
+        outcome: ILentOutcome,
+        format: (sql: string, values?: QueryValues) => { sql: string, valuesInText: boolean }
+    ): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            outcome.sent = false;
+            const timing: IAttemptTiming = { step: 'queue', queuedMs: 0 };
+            const settings = { timeout: this._queryTimeout, database: this._database, ...options };
+            const { database, signal } = settings;
+            const timeout = Pool._withinTimer(settings.timeout);
+            const metric: IOperationMetricOptions = this._metricOptions(database);
+            if (options.serviceId) {
+                metric.serviceName = options.serviceName || String(options.serviceId);
+            }
+            const queryTimer = new QueryTimer();
+            queryTimer.start();
+            // the attempt settles once: by fn, the borrow or the abort
+            let settled = false;
+            // a falsy error is a failure too
+            const record = (failed: boolean, error?: unknown) => {
+                queryTimer.end();
+                Metrics.recordOperation(queryTimer.get(), {
+                    ...metric, ...(failed ? { error: error || {} } : {}), step: timing.step,
+                    waitSeconds: timing.queuedMs / 1000
+                });
+            };
+            // the reason of the signal as it is, never told to passive health
+            const aborted = (reason: unknown) => {
+                settled = true;
+                outcome.aborted = true;
+                record(true, reason);
+                reject(reason);
+            };
+
+            const lend = (conn: mysql.PoolConnection) => {
+                outcome.ran = true;
+                // from here on the time of the attempt is the one of fn
+                timing.step = 'statement';
+                // what a statement gets once the connection takes none, see _lentClosed()
+                let closed: (() => unknown) | undefined;
+                // the statements out on the connection
+                const out = new Set<IOutStatement>();
+                // what the statements rejected with: fn rethrowing one is no error of its own
+                const made = new Set<unknown>();
+                let sentCount = 0;
+                let stopAbort: () => void = () => undefined;
+                // before the connection goes: what mysql2 calls back with after that is not
+                // passed on, and passive health does not hear of a drop of the package
+                const failOut = (error: unknown) => out.forEach(statement => statement.fail(error));
+                const dropSafely = () => {
+                    try {
+                        this._borrow.drop(conn);
+                    } catch (thrown) {
+                        this._logger.warn("Pool " + this.name + ": could not destroy the " +
+                            "connection of withConnection()", { nodeId: this.id, pool: this.name,
+                            error: thrown?.message || thrown });
+                    }
+                };
+
+                // The signal of the app calls this inside its abort(): nothing may be thrown.
+                // Settled first, so no callback of the destroy wins. No argument to the drop:
+                // a reason that is no Error would throw inside the socket
+                const onAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    stopAbort();
+                    const reason = abortReason(signal);
+                    closed = () => reason;
+                    failOut(reason);
+                    dropSafely();
+                    outcome.aborted = true;
+                    record(true, reason);
+                    reject(reason);
+                };
+                stopAbort = whenAborted(signal, onAbort);
+                // packets out of order: the borrow has dropped the connection by now
+                this._borrow.watch(conn, error => {
+                    closed ??= () => this._lentClosed('the connection was destroyed', false);
+                    failOut(Pool._onNode(error, this.id, true));
+                });
+
+                const statement = (sql: string, values: any, bound: boolean): Promise<any> => {
+                    let entry: IOutStatement | undefined;
+                    const promise = new Promise<any>((resolveStatement, rejectStatement) => {
+                        const fail = (error: unknown) => {
+                            made.add(error);
+                            rejectStatement(error);
+                        };
+                        // nothing went to mysql2
+                        const refuse = (error: unknown) => fail(Pool._onNode(error, this.id, false));
+                        if (closed) return fail(closed());
+                        let text = sql;
+                        if (!bound) {
+                            let written: { sql: string, valuesInText: boolean };
+                            try {
+                                written = format(sql, values);
+                            } catch (thrown) {
+                                return refuse(thrown);
+                            }
+                            text = written.sql;
+                            // the borrow made the sql_mode known, and the replies of fn keep it
+                            if (written.valuesInText && this._session.noBackslashEscapes(conn)) {
+                                return refuse(Pool._unsafeSqlMode());
+                            }
+                        }
+                        let done = false;
+                        const own: IOutStatement = {
+                            fail: error => {
+                                if (done) return;
+                                done = true;
+                                out.delete(own);
+                                fail(error);
+                            }
+                        };
+                        entry = own;
+                        out.add(own);
+                        // from here on the statement can run on the server
+                        const order = ++sentCount;
+                        outcome.sent = true;
+                        const onReply = (error: mysql.QueryError | null, result: unknown) => {
+                            if (done) return;
+                            done = true;
+                            out.delete(own);
+                            this._session.observe(conn, error, result);
+                            if (!error) return resolveStatement(result);
+                            Pool._onNode(error, this.id, true);
+                            this._status.realFailure(error, false);
+                            // the first statement and nothing else: nothing of fn ran
+                            const notReady = order === 1 && sentCount === 1 &&
+                                error.errno === NOT_READY && options.retryNotReady !== false;
+                            if (notReady) {
+                                outcome.notReady = error;
+                                closed ??= () => this._lentClosed('the node answered the first ' +
+                                    'statement with 1047, not ready', false);
+                            }
+                            if (isBroken(error)) {
+                                closed ??= () => this._lentClosed('the connection was destroyed',
+                                    false);
+                                failOut(this._lentClosed('the connection was destroyed', true));
+                                dropSafely();
+                            }
+                            fail(error);
+                        };
+                        try {
+                            if (bound) {
+                                this._session.executed(conn, sql);
+                                const ask = (sent: Reply) => conn.execute({ sql, values }, sent);
+                                this._session.send(conn, timeout, ask, onReply, Pool._boundTimedOut);
+                            } else {
+                                const ask = (sent: Reply) => conn.query({ sql: text }, sent);
+                                this._session.send(conn, timeout, ask, onReply);
+                            }
+                        } catch (thrown) {
+                            // mysql2 refused it before it wrote anything, such as values of
+                            // execute with undefined in them
+                            done = true;
+                            out.delete(own);
+                            sentCount--;
+                            outcome.sent = sentCount > 0;
+                            return refuse(thrown);
+                        }
+                        if (order === 1) this._session.used(conn);
+                    });
+                    if (entry) entry.promise = promise;
+                    return promise;
+                };
+
+                const finish = (failed: boolean, value: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    stopAbort();
+                    closed = () => this._lentClosed('its fn settled', false);
+                    if (out.size > 0) {
+                        // fn did not wait for it: nobody may be left to handle its rejection
+                        this._logger.warn("Pool " + this.name + ": the fn of withConnection() " +
+                            "settled with " + out.size + " statement(s) still out, the " +
+                            "connection was destroyed", { nodeId: this.id, pool: this.name });
+                        out.forEach(statement => statement.promise?.catch(() => undefined));
+                        failOut(this._lentClosed('its fn settled while the statement was out, ' +
+                            'and the connection was destroyed', true));
+                        dropSafely();
+                    } else {
+                        this._borrow.giveBack(conn);
+                    }
+                    if (outcome.notReady !== undefined) {
+                        record(true, outcome.notReady);
+                        return reject(outcome.notReady);
+                    }
+                    if (!failed) {
+                        record(false);
+                        return resolve(value as T);
+                    }
+                    outcome.own = !made.has(value);
+                    record(true, value);
+                    reject(value);
+                };
+
+                const lent: ILentConnection = Object.freeze({
+                    nodeId: this.id,
+                    query: (sql: string, values?: QueryValues) => statement(sql, values, false),
+                    execute: (sql: string, values: unknown[]) => statement(sql, values, true)
+                });
+                this._logger.debug(`withConnection in pool by host ${this.host}`);
+                let returned: unknown;
+                try {
+                    returned = fn(lent);
+                } catch (thrown) {
+                    return finish(true, thrown);
+                }
+                Promise.resolve(returned).then(
+                    value => finish(false, value), error => finish(true, error)
+                );
+            };
+
+            const borrowed: IAbortOutcome = {};
+            const target = { database, timeout, valuesInText: true };
+            this._borrow.take({ signal, target }, borrowed, timing).then(conn => {
+                // the signal aborted as the connection arrived: nobody used it
+                if (signal?.aborted) {
+                    this._borrow.giveBack(conn);
+                    return aborted(abortReason(signal));
+                }
+                lend(conn);
+            }, error => {
+                if (borrowed.aborted) return aborted(error);
+                // the borrow told passive health
+                settled = true;
+                record(true, error);
+                Pool._writeSent(error, false);
+                reject(error);
+            });
+        });
+    }
+
+    /**
+     * The error of a statement of the fn of withConnection() on a connection that takes none
+     * any more: fn settled, the node answered its first statement with 1047, or the connection
+     * was destroyed. Code MDC_CONNECTION_CLOSED
+     * @param why the reason, for the message
+     * @param sent the statement was handed to mysql2 before
+     * @private
+     */
+    private _lentClosed(why: string, sent: boolean): Error {
+        return Object.assign(
+            new Error("The connection of withConnection() takes no more statements: " + why),
+            { code: 'MDC_CONNECTION_CLOSED', sent, nodeId: this.id }
+        );
+    }
+
+    /**
+     * Write on the error of a statement of withConnection() its node and whether it was sent.
+     * A frozen error, or one that is no object, goes as it is
+     * @returns the same error
+     * @private
+     */
+    private static _onNode(error: any, nodeId: number, sent: boolean): any {
+        Pool._writeSent(error, sent);
+        try {
+            error.nodeId = nodeId;
+        } catch {
+            // see _writeSent()
+        }
+        return error;
+    }
+}
+
+// A statement of the fn of withConnection() that is out on the connection: what settles it
+// with an error, and its promise. Named below the class, so the lines above keep their numbers
+interface IOutStatement {
+    fail: (error: unknown) => void,
+    promise?: Promise<unknown>
 }
