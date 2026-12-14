@@ -1,4 +1,4 @@
-import { PoolConnection } from 'mysql2';
+import mysql, { PoolConnection } from 'mysql2';
 import mysqlPromise from 'mysql2/promise';
 import { createPoolCluster } from '../../index';
 import { cleanUp, describeRig, logger, readEnv, rootTo, until, untilEveryNode } from './support';
@@ -6,8 +6,9 @@ import { cleanUp, describeRig, logger, readEnv, rootTo, until, untilEveryNode } 
 // #199 on the three-node Galera rig: cluster.withConnection() runs the statements of fn on one
 // connection, so a procedure's OUT parameter is read with a SELECT after its CALL. The release
 // resets the session for the next caller, a statement fn sent runs once, and a node that
-// answers the first statement with 1047 hands fn to another node. The package's default
-// settings, as the app user, cluster hashing off. Skipped unless MDC_TEST_GALERA is set
+// answers the first statement with 1047 hands fn to another node. #202: a call sends no USE
+// and no DO 0 before fn on a connection it knows. The package's default settings, as the app
+// user, cluster hashing off. Skipped unless MDC_TEST_GALERA is set
 const TABLE = 'contract_lent';
 // It reads a table: a node out of the primary component answers a SELECT without one
 const WHO = `SELECT @@hostname AS host, COUNT(*) AS n FROM ${TABLE}`;
@@ -207,11 +208,102 @@ describeRig('withConnection, on Galera', () => {
         expect(await rows('twice?')).toBe(1);
     });
 
+    // #202. One node and one connection, so each call gets the connection the call before it
+    // had. Every USE and DO 0 a mysql2 connection is asked to send is written down: only the
+    // pool and fn send them
+    describe('the round trips of a call', () => {
+        let one: ReturnType<typeof createPoolCluster>;
+        let sent: string[] = [];
+        let restore = () => undefined;
+
+        beforeAll(async () => {
+            one = createPoolCluster({
+                clusterName: 'lent-one',
+                useClusterHashing: false,
+                defaultPoolSettings: {
+                    user: env.MDC_GALERA_USER,
+                    password: env.MDC_GALERA_PASSWORD,
+                    database: env.MDC_GALERA_DATABASE,
+                    connectionLimit: 1
+                },
+                hosts: [{
+                    host: env.MDC_GALERA_HOST, port: Number(env.MDC_GALERA_PORT1), id: 1,
+                    name: 'node1'
+                }],
+                logger: logger()
+            });
+            await one.connect();
+            await one.ready;
+        });
+        afterAll(() => cleanUp(() => one?.disconnect()));
+
+        beforeEach(() => {
+            sent = [];
+            let owner: any = (mysql as any).Connection.prototype;
+            while (!Object.prototype.hasOwnProperty.call(owner, 'query')) {
+                owner = Object.getPrototypeOf(owner);
+            }
+            const original = owner.query;
+            const spy = jest.spyOn(owner, 'query').mockImplementation(
+                function (this: unknown, ...args: any[]) {
+                    const sql = typeof args[0] === 'string' ? args[0] : args[0]?.sql;
+                    if (sql === 'DO 0' || /^USE /i.test(sql ?? '')) sent.push(sql);
+                    return original.apply(this, args);
+                }
+            );
+            restore = () => spy.mockRestore();
+        });
+        afterEach(() => restore());
+
+        it('the OUT-parameter call twice on one connection: no USE and no DO 0 before fn, and ' +
+            'the reset between them', async () => {
+            const outputs = () => one.withConnection(async conn => {
+                const [left] = await conn.query<any>('SELECT @x AS x');
+                await conn.execute('CALL lent_twice(?, @x)', [21]);
+                const [row] = await conn.query<any>('SELECT @x AS x, CONNECTION_ID() AS id');
+                return { ...row, left: left.x };
+            });
+
+            const before = await outputs();
+            const after = await outputs();
+
+            expect([before.x, after.x, before.left, after.left]).toEqual([42, 42, null, null]);
+            expect(after.id).toBe(before.id);
+            expect(sent).toEqual([]);
+        });
+
+        it('a USE inside fn: the server says the session changed, so the next call sends USE ' +
+            'first and runs on the database of the pool', async () => {
+            const where = 'SELECT DATABASE() AS db, CONNECTION_ID() AS id';
+            const away = await one.withConnection(async conn => {
+                await conn.query('USE information_schema');
+                return (await conn.query<any>(where))[0];
+            });
+            const back = await one.withConnection(async conn => (await conn.query<any>(where))[0]);
+
+            expect(away.db).toBe('information_schema');
+            expect([back.db, back.id]).toEqual([env.MDC_GALERA_DATABASE, away.id]);
+            const pools = 'USE ' + mysql.escapeId(env.MDC_GALERA_DATABASE);
+            expect(sent).toEqual(['USE information_schema', pools]);
+        });
+
+        it('values in the text after the reset: one DO 0 before the first, none after',
+            async () => {
+                const values = await one.withConnection(async conn => [
+                    (await conn.query<any>('SELECT ? AS v', ['a']))[0].v,
+                    (await conn.query<any>('SELECT ? AS v', ["b'c"]))[0].v
+                ]);
+
+                expect(values).toEqual(['a', "b'c"]);
+                expect(sent).toEqual(['DO 0']);
+            });
+    });
+
     // A node out of the primary component answers DO 0 and USE with 1047 too (measured on
     // the rig), so a borrow that sends one of them moves on with sent false before fn runs.
-    // fn meets the 1047 itself on a connection that needs neither: clean, on the database of
-    // the pool, its sql_mode known. A query() of DO 0 leaves the connection of the node asked
-    // first so, and it is the one the next borrow takes from that node
+    // The borrow of withConnection() sends no DO 0 (#202), and no USE on a connection on the
+    // database of the pool. A query() of DO 0 leaves the connection of the node asked first
+    // clean and on that database, and it is the one the next borrow takes from that node
     it('a node that answers the first statement of fn with 1047: fn runs again on another ' +
         'node, within the same call', async () => {
         expect(cluster.nodes().map(node => node.isValid)).toEqual([true, true, true]);

@@ -283,11 +283,20 @@ export class SessionState {
      * then reads a backslash in a string as a character, and the escaping of mysql2 does not
      * protect a value written into the text. Unknown before the first header, and after a
      * reset until the next one: mysql2 does not show the header of the reply to a reset.
-     * prepare() sends DO 0 for a statement with values in its text then, so the answer is
-     * known by the time it is read. False while unknown
+     * prepare() sends DO 0 for a statement with values in its text then, and so does a
+     * connection of withConnection() (#202), so the answer is known by the time it is read.
+     * False while unknown, see sqlModeKnown()
      */
     public noBackslashEscapes(connection: object): boolean {
         return this._sessions.get(connection)?.noBackslashEscapes === true;
+    }
+
+    /**
+     * Whether a header told the sql_mode bit since the connection was opened or last reset,
+     * see noBackslashEscapes()
+     */
+    public sqlModeKnown(connection: object): boolean {
+        return this._sessions.get(connection)?.noBackslashEscapes !== undefined;
     }
 
     /**
@@ -462,14 +471,14 @@ export class SessionState {
 
     /**
      * A statement of the fn of withConnection() went out on the connection. The pool sees
-     * neither the user variables, temporary tables and transaction it can leave nor a USE, so
-     * the connection is dirty, on no known database: its release resets it, and the next
-     * statement of the pool sends USE first. Unlike lend(), the sql_mode bit and the texts of
-     * execute stay: the replies of fn go on setting them, and fn may run execute again
+     * neither the user variables, temporary tables and transaction it can leave, so the
+     * connection is dirty: its release resets it. The database stays, as the reset keeps it:
+     * the replies of fn go through observe(), whose rule for the database sees a USE of fn as
+     * it sees one of query(), through session tracking (#202). Unlike lend(), the sql_mode bit
+     * and the texts of execute stay too: the replies of fn go on setting them, and fn may run
+     * execute again
      */
     public used(connection: mysql.PoolConnection): void {
-        const session = this._session(connection);
-        session.dirty = true;
-        session.database = undefined;
+        this._session(connection).dirty = true;
     }
 }

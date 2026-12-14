@@ -1072,9 +1072,10 @@ export class Pool {
     /**
      * One attempt of withConnection() of the cluster: take a connection as query() does, lend
      * it to fn as an ILentConnection, and give it back once fn settled. The borrow gets the
-     * connection on `database` and asks its sql_mode when it is unknown, as for a query() with
-     * values in its text: fn may send one. Between the statements of fn nothing is sent, so the
-     * user variables and a transaction of fn stay until it settles.
+     * connection on `database` and does not ask its sql_mode: a query() of fn with values in
+     * its text sends DO 0 first while the mode is unknown, and the statements fn sends while
+     * that is out wait behind it, in call order (#202). Between the statements of fn nothing
+     * else is sent, so the user variables and a transaction of fn stay until it settles.
      * Each statement goes through SessionState.send() with `timeout`, and its reply through
      * observe(). Its error carries `nodeId`, and `sent`: true once it was handed to mysql2.
      * Passive health hears of it as of an error of query(). After the first statement the
@@ -1172,6 +1173,70 @@ export class Pool {
                     failOut(Pool._onNode(error, this.id, true));
                 });
 
+                // A command on the connection failed on the server or on the way. Passive
+                // health hears of it. The first one with nothing of fn sent before it answered
+                // 1047: the attempt moves on, and the connection takes no more. One that left
+                // the connection unusable fails the others out and destroys it
+                const failedOnNode = (error: mysql.QueryError, first: boolean, sent: boolean) => {
+                    Pool._onNode(error, this.id, sent);
+                    this._status.realFailure(error, false);
+                    if (first && error.errno === NOT_READY && options.retryNotReady !== false) {
+                        outcome.notReady = error;
+                        closed ??= () => this._lentClosed('the node answered the first ' +
+                            'statement with 1047, not ready', false);
+                    }
+                    if (isBroken(error)) {
+                        closed ??= () => this._lentClosed('the connection was destroyed', false);
+                        failOut(this._lentClosed('the connection was destroyed', true));
+                        dropSafely();
+                    }
+                };
+
+                // The statements of fn that wait for the DO 0 of askSqlMode(), in call order:
+                // the query() that asked first. Undefined while no DO 0 is out
+                let held: IHeldStatement[] | undefined;
+                // Ask the sql_mode with DO 0, whose header has the bit of NO_BACKSLASH_ESCAPES,
+                // then let the held statements go. Not a statement of fn: it is not counted as
+                // sent, and its error carries sent: false. As the first statement of fn for the
+                // 1047 rule. Out on the connection, so an abort, the end of fn and a drop fail
+                // it as they fail a statement: the held statements then fail as the
+                // connection takes no more (#202)
+                const askSqlMode = () => {
+                    let done = false;
+                    const release = (error?: unknown) => {
+                        const waiting = held ?? [];
+                        held = undefined;
+                        // the query() that asked cannot go without the answer
+                        if (error !== undefined) waiting[0]?.fail(error);
+                        waiting.forEach(next => next.go());
+                    };
+                    const ask: IOutStatement = {
+                        fail: () => {
+                            if (done) return;
+                            done = true;
+                            out.delete(ask);
+                            release();
+                        }
+                    };
+                    out.add(ask);
+                    const onReply = (error: mysql.QueryError | null, result: unknown) => {
+                        if (done) return;
+                        done = true;
+                        out.delete(ask);
+                        this._session.observe(conn, error, result);
+                        if (error) failedOnNode(error, sentCount === 0, false);
+                        release(error ?? undefined);
+                    };
+                    try {
+                        const sendAsk = (sent: Reply) => conn.query({ sql: 'DO 0' }, sent);
+                        this._session.send(conn, timeout, sendAsk, onReply);
+                    } catch (thrown) {
+                        done = true;
+                        out.delete(ask);
+                        release(Pool._onNode(thrown, this.id, false));
+                    }
+                };
+
                 const statement = (sql: string, values: any, bound: boolean): Promise<any> => {
                     let entry: IOutStatement | undefined;
                     const promise = new Promise<any>((resolveStatement, rejectStatement) => {
@@ -1183,6 +1248,7 @@ export class Pool {
                         const refuse = (error: unknown) => fail(Pool._onNode(error, this.id, false));
                         if (closed) return fail(closed());
                         let text = sql;
+                        let valuesInText = false;
                         if (bound) {
                             // As execute() of the cluster refuses them. mysql2 would send the
                             // prepare for a hole, and fail the statement after it
@@ -1205,73 +1271,79 @@ export class Pool {
                             }
                             if ('refusal' in written) return refuse(written.refusal);
                             text = written.sql;
-                            // A statement still out can change the sql_mode before mysql2
-                            // sends this one. Not held back: a later one would overtake it
-                            if (written.valuesInText && out.size > 0) {
+                            valuesInText = written.valuesInText;
+                            // A statement still out, or the DO 0 of askSqlMode(), can change
+                            // the sql_mode before mysql2 sends this one. Not held back: a
+                            // later one would overtake it
+                            if (valuesInText && out.size > 0) {
                                 return refuse(Pool._lentModeMayChange());
-                            }
-                            // the borrow made the sql_mode known, and the replies of fn keep it
-                            if (written.valuesInText && this._session.noBackslashEscapes(conn)) {
-                                return refuse(Pool._unsafeSqlMode());
                             }
                         }
                         let done = false;
-                        const own: IOutStatement = {
-                            fail: error => {
-                                if (done) return;
-                                done = true;
-                                out.delete(own);
-                                fail(error);
-                            }
-                        };
-                        entry = own;
-                        out.add(own);
-                        // from here on the statement can run on the server
-                        const order = ++sentCount;
-                        outcome.sent = true;
-                        const onReply = (error: mysql.QueryError | null, result: unknown) => {
+                        const fails = (error: unknown) => {
                             if (done) return;
                             done = true;
                             out.delete(own);
-                            this._session.observe(conn, error, result);
-                            if (!error) return resolveStatement(result);
-                            Pool._onNode(error, this.id, true);
-                            this._status.realFailure(error, false);
-                            // the first statement and nothing else: nothing of fn ran
-                            const notReady = order === 1 && sentCount === 1 &&
-                                error.errno === NOT_READY && options.retryNotReady !== false;
-                            if (notReady) {
-                                outcome.notReady = error;
-                                closed ??= () => this._lentClosed('the node answered the first ' +
-                                    'statement with 1047, not ready', false);
-                            }
-                            if (isBroken(error)) {
-                                closed ??= () => this._lentClosed('the connection was destroyed',
-                                    false);
-                                failOut(this._lentClosed('the connection was destroyed', true));
-                                dropSafely();
-                            }
                             fail(error);
                         };
-                        try {
-                            if (bound) {
-                                this._session.executed(conn, sql);
-                                const ask = (sent: Reply) => conn.execute({ sql, values }, sent);
-                                this._session.send(conn, timeout, ask, onReply, Pool._boundTimedOut);
-                            } else {
-                                const ask = (sent: Reply) => conn.query({ sql: text }, sent);
-                                this._session.send(conn, timeout, ask, onReply);
+                        const go = () => {
+                            if (done) return;
+                            // a held statement, once the connection takes no more
+                            if (closed) return fails(closed());
+                            // known by now: from a reply of fn, or from askSqlMode()
+                            if (valuesInText && this._session.noBackslashEscapes(conn)) {
+                                return fails(Pool._onNode(Pool._unsafeSqlMode(), this.id, false));
                             }
-                        } catch (thrown) {
-                            // mysql2 refused it before it wrote anything, such as values of
-                            // execute with undefined in them
-                            done = true;
-                            out.delete(own);
-                            sentCount--;
-                            outcome.sent = sentCount > 0;
-                            return refuse(thrown);
+                            out.add(own);
+                            // from here on the statement can run on the server
+                            const order = ++sentCount;
+                            outcome.sent = true;
+                            const onReply = (error: mysql.QueryError | null, result: unknown) => {
+                                if (done) return;
+                                done = true;
+                                out.delete(own);
+                                this._session.observe(conn, error, result);
+                                if (!error) return resolveStatement(result);
+                                // the first statement and nothing else: nothing of fn ran
+                                failedOnNode(error, order === 1 && sentCount === 1, true);
+                                fail(error);
+                            };
+                            try {
+                                if (bound) {
+                                    this._session.executed(conn, sql);
+                                    const ask = (sent: Reply) => conn.execute({ sql, values }, sent);
+                                    this._session.send(conn, timeout, ask, onReply,
+                                        Pool._boundTimedOut);
+                                } else {
+                                    const ask = (sent: Reply) => conn.query({ sql: text }, sent);
+                                    this._session.send(conn, timeout, ask, onReply);
+                                }
+                            } catch (thrown) {
+                                // mysql2 refused it before it wrote anything, such as values of
+                                // execute with undefined in them
+                                done = true;
+                                out.delete(own);
+                                sentCount--;
+                                outcome.sent = sentCount > 0;
+                                return refuse(thrown);
+                            }
+                            if (order === 1) this._session.used(conn);
+                        };
+                        const own: IHeldStatement = { fail: fails, go };
+                        entry = own;
+                        // behind a DO 0 that is out: it goes once that is answered
+                        if (held) {
+                            held.push(own);
+                            return;
                         }
-                        if (order === 1) this._session.used(conn);
+                        // The sql_mode is unknown since the connection was opened or reset:
+                        // the borrow no longer asks it, as most fn never write values into
+                        // their text (#202)
+                        if (valuesInText && !this._session.sqlModeKnown(conn)) {
+                            held = [own];
+                            return askSqlMode();
+                        }
+                        go();
                     });
                     if (entry) entry.promise = promise;
                     return promise;
@@ -1283,11 +1355,14 @@ export class Pool {
                     stopAbort();
                     closed = () => this._lentClosed('its fn settled', false);
                     if (out.size > 0) {
+                        // the statements of fn: those held behind a DO 0 too, not the DO 0
+                        const waiting = [...out, ...(held ?? [])]
+                            .filter(statement => statement.promise);
                         // fn did not wait for it: nobody may be left to handle its rejection
                         this._logger.warn("Pool " + this.name + ": the fn of withConnection() " +
-                            "settled with " + out.size + " statement(s) still out, the " +
+                            "settled with " + waiting.length + " statement(s) still out, the " +
                             "connection was destroyed", { nodeId: this.id, pool: this.name });
-                        out.forEach(statement => statement.promise?.catch(() => undefined));
+                        waiting.forEach(statement => statement.promise?.catch(() => undefined));
                         failOut(this._lentClosed('its fn settled while the statement was out, ' +
                             'and the connection was destroyed', true));
                         dropSafely();
@@ -1325,7 +1400,8 @@ export class Pool {
             };
 
             const borrowed: IAbortOutcome = {};
-            const target = { database, timeout, valuesInText: true };
+            // no DO 0: a query() of fn with values in its text asks the sql_mode, see askSqlMode()
+            const target = { database, timeout };
             this._borrow.take({ signal, target }, borrowed, timing).then(conn => {
                 // the signal aborted as the connection arrived: nobody used it
                 if (signal?.aborted) {
@@ -1396,4 +1472,10 @@ export class Pool {
 interface IOutStatement {
     fail: (error: unknown) => void,
     promise?: Promise<unknown>
+}
+
+// A statement of the fn of withConnection() that waits for the DO 0 of askSqlMode(): go()
+// sends it, or fails it when the connection takes no more by then
+interface IHeldStatement extends IOutStatement {
+    go: () => void
 }
