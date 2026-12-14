@@ -973,8 +973,9 @@ itself at `debug`.
   gets `sent: false` and `nodeId` and is never sent. When
   `_session.sqlModeKnown(conn)` is false, such a query starts `askSqlMode()`
   and waits for it, see the next item. Then `go()`: a closed connection fails
-  it, `_session.noBackslashEscapes(conn)` refuses it with
-  `MDC_UNSAFE_SQL_MODE`, else
+  it, a query with values in the text is refused with `MDC_UNSAFE_SQL_MODE`
+  when `_session.noBackslashEscapes(conn)` is true or the mode is still
+  unknown, which the holding above never lets happen, else
   `_session.send()` with the per-statement `timeout`, `conn.query({ sql })` or,
   after `_session.executed()`, `conn.execute({ sql, values })` with
   `_boundTimedOut`. `outcome.sent` is true from the first send, and back to
@@ -993,7 +994,9 @@ itself at `debug`.
   For the 1047 rule it is the first statement when `sentCount` is 0. A failed
   `DO 0` rejects the query that asked with its error; the held statements go
   on, or fail with the error of the closed connection when it took none any
-  more.
+  more. An abort, the end of `fn` and packets out of order fail the `DO 0`
+  itself: the query that asked was never sent, so it gets that error of the
+  closed connection too, `sent: false`, as the held statements do.
 - **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,
   goes to `_status.realFailure(error, false)` through `failedOnNode()`, and
   rejects the statement. A 1047 of the first statement, with nothing else sent

@@ -515,6 +515,12 @@ measured on the rig of [testing.md](testing.md#the-galera-rig). When the borrow 
 statement and runs again on the next node. With `retryNotReady: false` the call rejects with
 that 1047 instead, as `query()` does on such a node.
 
+A connection that died while it idled for less than `probeIdle` gets no probe. The first
+statement of `fn` meets it, or the `DO 0` before a `conn.query()` with values in its text.
+The call rejects with that error, such as a lost connection or a timeout, and moves nowhere,
+as `query()` does for a statement sent on such a connection. On 4.3.1-rc.4 the borrow's
+`DO 0` met it, and the call moved before `fn` ran (#202).
+
 When the moves run out, the call rejects with the error of the node tried last, with
 `nodeErrors`, as `query()` does, see [subsystems/cluster.md](subsystems/cluster.md#9-aggregated-failure--stale-while-down).
 `fn` runs at most once per node.
@@ -581,10 +587,16 @@ the execute of the `CALL`, the `SELECT`, and the reset at the release, which run
 call resolved. The reset drops the prepared statement, so each call prepares it again. A
 reply whose header says the session state changed, bit `0x4000`, makes the database unknown,
 and the next call sends `USE` first: the reply to a `USE` in `fn` has it, and so may a
-procedure of another database or one that sets a tracked variable. A server with
-`session_track_schema=OFF` sends no such bit for a `USE`, so a `USE` in `fn` goes unseen there,
-as one sent through `query()` does. On 4.3.1-rc.4 the same call took six: a `USE` and a
-`DO 0` before `fn` as well.
+procedure of another database or one that sets a tracked variable. On 4.3.1-rc.4 the same
+call took six: a `USE` and a `DO 0` before `fn` as well.
+
+A `USE` in `fn` goes unseen when its reply has no such bit, or when the pool never reads it:
+on a server with `session_track_schema=OFF`, after `fn` set `session_track_schema` off itself,
+on a connection whose `flags` drop `SESSION_TRACK`, or in a batch of `MULTI_STATEMENTS` that
+failed after its `USE`. The next statement of the pool on that connection then runs on the
+database of that `USE`, as after a `USE` sent through `query()`. On 4.3.1-rc.4 the borrow sent
+`USE` before every call, so none of these reached the next caller. Name the database in the
+statement there, such as `CALL other.p(?)`, instead of a `USE` in `fn`.
 
 ### The signal of withConnection
 
