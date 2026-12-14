@@ -953,11 +953,11 @@ itself at `debug`.
 `Pool.withConnection` does one attempt:
 
 - **The borrow.** `_borrow.take({ signal, target }, borrowed, timing)` with
-  `target` `{ database, timeout, valuesInText: true }`. So the prepare step of
-  the borrow sends `DO 0` when the `sql_mode` of the connection is unknown,
-  before `fn` gets it: no step of the pool may run between the statements of
-  `fn`, since a reset there would wipe its user variables or an open
-  transaction. An error of the borrow is recorded, gets `sent: false` and
+  `target` `{ database, timeout }`. Since 4.3.1-rc.5 (#202) it asks no
+  `sql_mode`: most `fn` never write values into their text, and the `DO 0`
+  cost every call a round trip. No step of the borrow may run between the
+  statements of `fn`, since a reset there would wipe its user variables or an
+  open transaction. An error of the borrow is recorded, gets `sent: false` and
   rejects. An abort that lands as the borrow resolves gives the unused
   connection back with `giveBack()`.
 - **The lent connection.** A frozen `{ nodeId, query, execute }`. A statement
@@ -969,19 +969,36 @@ itself at `debug`.
   through the list of errors the statements made, so `fn` rethrowing it counts
   as an error of `fn`'s own, as `query()` throws it untouched. When the values
   changed the text it refuses with `MDC_UNSAFE_SQL_MODE` while another
-  statement is out, since that one can change the `sql_mode` first, and when
-  `_session.noBackslashEscapes(conn)` is true. A refusal gets `sent: false`
-  and `nodeId` and is never sent. Then
+  statement is out, since that one can change the `sql_mode` first. A refusal
+  gets `sent: false` and `nodeId` and is never sent. When
+  `_session.sqlModeKnown(conn)` is false, such a query starts `askSqlMode()`
+  and waits for it, see the next item. Then `go()`: a closed connection fails
+  it, `_session.noBackslashEscapes(conn)` refuses it with
+  `MDC_UNSAFE_SQL_MODE`, else
   `_session.send()` with the per-statement `timeout`, `conn.query({ sql })` or,
   after `_session.executed()`, `conn.execute({ sql, values })` with
   `_boundTimedOut`. `outcome.sent` is true from the first send, and back to
   false when mysql2 throws at the send of the only statement; that statement
   rejects with the throw, `sent: false`. After the first send
-  `_session.used(conn)` marks the session dirty on no known database.
+  `_session.used(conn)` marks the session dirty. Its database stays: the reset
+  keeps it, and the 0x4000 rule of `observe()` sees a `USE` of `fn` as it sees
+  one of `query()` (#202).
+- **`askSqlMode()`.** `DO 0` through `_session.send()` with the
+  per-statement `timeout`, out on the connection as a statement is, so an
+  abort, the end of `fn` and a drop fail it. While it is out, `held` keeps the
+  statements `fn` sends, the query that asked first, and they go through
+  `go()` in call order once it is answered: a query with values in the text
+  is refused at the call already, since the `DO 0` is out. Not a statement of
+  `fn`: `sentCount` and `outcome.sent` stay, and its error gets `sent: false`.
+  For the 1047 rule it is the first statement when `sentCount` is 0. A failed
+  `DO 0` rejects the query that asked with its error; the held statements go
+  on, or fail with the error of the closed connection when it took none any
+  more.
 - **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,
-  goes to `_status.realFailure(error, false)`, and rejects the statement. A
-  1047 of the first statement, with nothing else sent and `retryNotReady` not
-  `false`, becomes `outcome.notReady` and closes the connection. An error
+  goes to `_status.realFailure(error, false)` through `failedOnNode()`, and
+  rejects the statement. A 1047 of the first statement, with nothing else sent
+  and `retryNotReady` not `false`, becomes `outcome.notReady` and closes the
+  connection. An error
   `isBroken()` reads as broken, fatal or `PROTOCOL_SEQUENCE_TIMEOUT`, closes it,
   fails the other statements out with `MDC_CONNECTION_CLOSED` and `sent: true`,
   and drops it at once.

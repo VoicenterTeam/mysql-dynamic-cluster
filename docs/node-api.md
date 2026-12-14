@@ -474,7 +474,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `signal` | none | Ends the call when it aborts, see [The signal](#the-signal-of-withconnection). `null` counts as none. |
 | `retryNotReady` | `true` | Run `fn` again on the next node after its first statement got 1047, see [Which node](#which-node-of-withconnection). `false`: the 1047 goes to `fn` as any other error. |
 | `maxRetry` | `errorRetryCount` | How many nodes the call may try, as for `query()`. |
-| `timeout` | `queryTimeout` | The time limit of each statement of `fn`, in ms, and of the `USE` and `DO 0` before `fn`. Not of the whole call. `0` means none. |
+| `timeout` | `queryTimeout` | The time limit of each statement of `fn`, in ms, of the `USE` before `fn`, and of the `DO 0` a `conn.query()` with values in its text may send first. Not of the whole call. `0` means none. |
 | `database` | the one of the pool | The database the connection is on when `fn` gets it. |
 | `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
 
@@ -485,17 +485,18 @@ There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()
 The nodes come in the order of `query()`: the pinned node of the service first when it is
 valid, then the valid nodes by load score, at most `maxRetry` of them. The connection is taken
 as for `query()`: the queue of mysql2, the probe of an idle connection, the reset of a dirty
-one, a `USE` when it is on another database, and a `DO 0` when its `sql_mode` is unknown.
-The check of `NO_BACKSLASH_ESCAPES` below needs that mode before `fn` runs.
+one, and a `USE` when it is on another database. Since 4.3.1-rc.5 (#202) the borrow sends no
+`DO 0`: a `conn.query()` with values in its text sends one first while the `sql_mode` is
+unknown, see [Errors of withConnection](#errors-of-withconnection).
 
 The call moves to the next node in two cases only:
 
 | What happened | Next node |
 | --- | --- |
-| The borrow failed before anything was sent: no connection, a probe, the reset, the `USE` or the `DO 0` failed. `sent: false` | yes, `fn` never ran |
+| The borrow failed before anything was sent: no connection, a probe, the reset or the `USE` failed. `sent: false` | yes, `fn` never ran |
 | A refused login, errno 1045, 1698, 1044, 3118, 3955 or 1130 | no, as for `query()`: every node of the cluster refuses the same way |
 | Packets out of order during the borrow | no, as for `query()` |
-| The first statement of `fn` got 1047 while nothing else was sent, and `retryNotReady` is not `false` | yes: `fn` runs again from the start on the next node |
+| The first statement of `fn` got 1047 while nothing else was sent, and `retryNotReady` is not `false`. The `DO 0` a `conn.query()` with values in its text sends first counts as that statement, and its 1047 has `sent: false` | yes: `fn` runs again from the start on the next node |
 | `fn` sent anything else, or a later statement got 1047 | no |
 | `fn` threw or rejected with an error of its own | no |
 | A statement refused before it was sent, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
@@ -507,10 +508,12 @@ After that 1047, `conn` takes no more statements: each later one rejects with
 settled with, also when it caught the 1047 and resolved. Write `fn` so that it can run twice
 from the start. With `retryNotReady: false` the call never moves after `fn` ran.
 
-A Galera node outside the primary component answers the `USE` and the `DO 0` of the borrow
-with 1047 too, as measured on the rig of [testing.md](testing.md#the-galera-rig). When the
-borrow sends one of them, the call moves before `fn` runs there, with `sent: false`. `fn`
-meets the 1047 itself only on a connection that needs neither.
+A Galera node outside the primary component answers `USE` and `DO 0` with 1047 too, as
+measured on the rig of [testing.md](testing.md#the-galera-rig). When the borrow sends a
+`USE`, the call moves before `fn` runs there, with `sent: false`. On a connection already on
+`database`, which is the usual case since 4.3.1-rc.5, `fn` meets the 1047 at its first
+statement and runs again on the next node. With `retryNotReady: false` the call rejects with
+that 1047 instead, as `query()` does on such a node.
 
 When the moves run out, the call rejects with the error of the node tried last, with
 `nodeErrors`, as `query()` does, see [subsystems/cluster.md](subsystems/cluster.md#9-aggregated-failure--stale-while-down).
@@ -533,9 +536,13 @@ A statement error that `fn` catches does not end the call: `fn` decides. `conn.q
 values refuses before mysql2 gets the statement, with `sent: false`, in the cases `query()`
 refuses before any node: a `:name` in quotes or backticks (`MDC_QUOTED_PLACEHOLDER`) and
 values that can end a comment a server skips (`MDC_UNSAFE_COMMENT_VALUE`). Under
-`NO_BACKSLASH_ESCAPES`, which the borrow reads before `fn` and every OK header of `fn` keeps
-up to date, values in the text are refused with `MDC_UNSAFE_SQL_MODE`, see
+`NO_BACKSLASH_ESCAPES`, values in the text are refused with `MDC_UNSAFE_SQL_MODE`, see
 [subsystems/cluster.md](subsystems/cluster.md#values-in-the-text-under-no_backslash_escapes).
+Every OK header keeps that mode up to date. While it is unknown, after the connection was
+opened or reset and before a reply of `fn` with a header, `conn.query()` with values in its
+text sends `DO 0` first, and the statements `fn` sends while that is out wait behind it and go
+in call order (#202). A `conn.execute()`, or a `conn.query()` with no values, needs no mode
+and sends no `DO 0`.
 That check holds only with nothing else out on the connection: a statement `fn` sent and did
 not await yet can change the `sql_mode` before mysql2 sends the next one. So `conn.query()`
 with values in the text is also refused with `MDC_UNSAFE_SQL_MODE` while another statement of
@@ -555,7 +562,7 @@ anything, rejects the statement the same way.
 | `fn` | The connection |
 | --- | --- |
 | sent nothing | goes back as it is |
-| sent a statement, and every statement was answered | goes back after a reset: the server drops the user variables, temporary tables, prepared statements and an open transaction of `fn`. The next statement of the pool on it sends `USE` first |
+| sent a statement, and every statement was answered | goes back after a reset: the server drops the user variables, temporary tables, prepared statements and an open transaction of `fn`. The reset keeps the database, so the next statement of the pool on it sends no `USE`, unless a reply of `fn` said the session state changed (#202) |
 | got an error reply, such as 1644 of a `SIGNAL` | the same |
 | got 1047 | destroyed when `fn` settled: a node that is not ready answers no reset |
 | got a lost connection, a timeout, or packets out of order | destroyed at once. Each later statement rejects with `MDC_CONNECTION_CLOSED` |
@@ -568,12 +575,23 @@ back one left open.
 After `fn` settled, `conn` takes no more statements. A call rejects with
 `MDC_CONNECTION_CLOSED`, `sent: false`, and sends nothing.
 
+Since 4.3.1-rc.5 (#202), a call on a connection the pool knows sends nothing before `fn`.
+A bound `CALL` and the `SELECT` of its OUT parameter take four round trips: the prepare and
+the execute of the `CALL`, the `SELECT`, and the reset at the release, which runs after the
+call resolved. The reset drops the prepared statement, so each call prepares it again. A
+reply whose header says the session state changed, bit `0x4000`, makes the database unknown,
+and the next call sends `USE` first: the reply to a `USE` in `fn` has it, and so may a
+procedure of another database or one that sets a tracked variable. A server with
+`session_track_schema=OFF` sends no such bit for a `USE`, so a `USE` in `fn` goes unseen there,
+as one sent through `query()` does. On 4.3.1-rc.4 the same call took six: a `USE` and a
+`DO 0` before `fn` as well.
+
 ### The signal of withConnection
 
 | The signal aborts | What happens |
 | --- | --- |
 | Before the call | It rejects with the reason. No node is asked |
-| While the request waits for a connection, or during the probe, reset, `USE` or `DO 0` | As for `query()`: the request leaves the queue, a connection the borrow holds is destroyed, `fn` never runs |
+| While the request waits for a connection, or during the probe, reset or `USE` | As for `query()`: the request leaves the queue, a connection the borrow holds is destroyed, `fn` never runs |
 | As the borrow hands over the connection, before `fn` | `fn` never runs. The connection goes back to the pool as it is: nobody used it |
 | While `fn` runs | The call rejects with the reason at once. The statement out, and every later one, rejects with the reason. The connection is destroyed: the statement may still run on the server. No other node is tried, and passive health is not told |
 | After the call settled | Nothing |

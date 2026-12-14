@@ -522,7 +522,9 @@ every other command of the pool. `query()` and
   timeout of the query, and `observe()` reads its header. An error there
   marks the connection dirty and fails the call with `sent: false`.
   `query()` reads the bit through `noBackslashEscapes(connection)`, false
-  while unknown, to refuse values written into the text. Inside a transaction of `multiStatementQuery()` only the
+  while unknown, to refuse values written into the text. Since 4.3.1-rc.5,
+  `sqlModeKnown(connection)` says whether it is known, for the `DO 0` of a
+  `withConnection()` statement (#202). Inside a transaction of `multiStatementQuery()` only the
   `COMMIT` or `ROLLBACK` sets it, as for the dirty rule.
 - **The time limit of a command.** Since 4.0.0 (#120). `send()` sends the
   statement of `query()` and `execute()`, the `USE` and the `DO 0` before
@@ -565,17 +567,22 @@ every other command of the pool. `query()` and
   bounded the same way and with `sent: false` when that fails, but the
   release of a lent connection leaves none such.
 - **A connection of `withConnection()`.** Since 4.3.1-rc.4 (#199). The
-  borrow gets it ready as for a `query()` with values in its text, `DO 0`
-  included, before `fn` gets it. Then nothing of the pool is sent between
-  the statements of `fn`: `prepare()` would reset a dirty connection and wipe
-  the user variables or the transaction of `fn`. Each statement of `fn` goes
-  through `send()` and `observe()`, and a bound one through `executed()`, as
-  for `query()`. After the first one, `used()` marks the session dirty on no
-  known database, without the closes of `lend()`: the replies of `fn` keep
-  `noBackslashEscapes` up to date, and `fn` may run its `execute` again. So
+  borrow gets it ready as for a `query()` with no values in its text: a reset
+  when dirty and a `USE` when on another database, no `DO 0` (#202). Then
+  nothing of the pool is sent between the statements of `fn`: `prepare()`
+  would reset a dirty connection and wipe the user variables or the
+  transaction of `fn`. The one exception is the `DO 0` a statement of `fn`
+  with values in its text sends first while `sqlModeKnown()` is false. Each
+  statement of `fn` goes through `send()` and `observe()`, and a bound one
+  through `executed()`, as for `query()`. After the first one, `used()` marks
+  the session dirty, without the closes of `lend()`: the replies of `fn` keep
+  `noBackslashEscapes` up to date, and `fn` may run its `execute` again. Since
+  4.3.1-rc.5 the database stays: the reset keeps it, and a `USE` of `fn` has
+  a header with 0x4000, which `observeDatabase()` reads as for `query()`. So
   the release resets it, or drops it after a 1047, and the next statement of
-  the pool sends `USE`. A `fn` that sent nothing leaves the session as the
-  borrow left it. See [cluster.md](./cluster.md#withconnection).
+  the pool sends `USE` only when the database became unknown. A `fn` that
+  sent nothing leaves the session as the borrow left it. See
+  [cluster.md](./cluster.md#withconnection).
 - **A cap on statements.** `resetAfterStatements` (1000 by default): every
   reply counts, through `observeDatabase()`, and the one that reaches the
   cap makes the connection dirty, so its release resets it and the count
@@ -1044,7 +1051,8 @@ Added in 4.3.1-rc.4 (#199), at the end of the class, for `withConnection()`
 of the node API:
 
 - `withConnection(fn, options, outcome, format)` does one attempt of
-  `GaleraCluster.withConnection()`: the borrow with `valuesInText: true`,
+  `GaleraCluster.withConnection()`: the borrow with no `valuesInText`
+  since 4.3.1-rc.5 (#202),
   `fn` with a frozen `ILentConnection`, every statement through the session,
   and the release once `fn` settled. It fills `outcome`, an `ILentOutcome`
   with `sent`, `aborted`, `ran`, `notReady` and `own`, for the node loop of
