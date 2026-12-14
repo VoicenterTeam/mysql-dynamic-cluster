@@ -264,10 +264,13 @@ export const lentTypes: [
     Same<ILentConnection['nodeId'], number>,
     Same<Cluster['withConnection'], <T>(
         fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
-    ) => Promise<T>>
-] = [true, true, true];
+    ) => Promise<T>>,
+    // the values of execute are optional, as those of execute() of the cluster
+    Same<Parameters<ILentConnection['execute']>, [sql: string, values?: unknown[]]>
+] = [true, true, true, true];
 export const lent: Promise<number> = cluster.withConnection(async conn => {
     await conn.execute('CALL p(?, @n1)', [1]);
+    await conn.execute('SELECT 1');
     const rows = await conn.query<any[]>('SELECT @n1 AS n1', []);
     return conn.nodeId + rows.length;
 }, { signal: AbortSignal.abort(), retryNotReady: false, timeout: 1000, database: 'd' });

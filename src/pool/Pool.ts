@@ -1092,7 +1092,8 @@ export class Pool {
     public withConnection<T>(
         fn: (conn: ILentConnection) => Promise<T>, options: IWithConnectionOptions,
         outcome: ILentOutcome,
-        format: (sql: string, values?: QueryValues) => { sql: string, valuesInText: boolean }
+        format: (sql: string, values?: QueryValues) =>
+            { sql: string, valuesInText: boolean } | { refusal: Error }
     ): Promise<T> {
         return new Promise<T>((resolve, reject) => {
             outcome.sent = false;
@@ -1182,14 +1183,33 @@ export class Pool {
                         const refuse = (error: unknown) => fail(Pool._onNode(error, this.id, false));
                         if (closed) return fail(closed());
                         let text = sql;
-                        if (!bound) {
-                            let written: { sql: string, valuesInText: boolean };
+                        if (bound) {
+                            // As execute() of the cluster refuses them. mysql2 would send the
+                            // prepare for a hole, and fail the statement after it
+                            const unbindable = values !== undefined && values !== null &&
+                                (!Array.isArray(values) || values.includes(undefined) ||
+                                    values.some(value => typeof value === 'function'));
+                            if (unbindable) {
+                                return refuse(new TypeError("execute: values must be an array, " +
+                                    "with no undefined and no function in it"));
+                            }
+                        } else {
+                            let written: ReturnType<typeof format>;
                             try {
                                 written = format(sql, values);
                             } catch (thrown) {
-                                return refuse(thrown);
+                                // What a value of the app threw while it was written: as it
+                                // is, as query() of the cluster throws it. Not made by a
+                                // statement, so fn rethrowing it is an error of fn's own
+                                return rejectStatement(thrown);
                             }
+                            if ('refusal' in written) return refuse(written.refusal);
                             text = written.sql;
+                            // A statement still out can change the sql_mode before mysql2
+                            // sends this one. Not held back: a later one would overtake it
+                            if (written.valuesInText && out.size > 0) {
+                                return refuse(Pool._lentModeMayChange());
+                            }
                             // the borrow made the sql_mode known, and the replies of fn keep it
                             if (written.valuesInText && this._session.noBackslashEscapes(conn)) {
                                 return refuse(Pool._unsafeSqlMode());
@@ -1290,7 +1310,7 @@ export class Pool {
                 const lent: ILentConnection = Object.freeze({
                     nodeId: this.id,
                     query: (sql: string, values?: QueryValues) => statement(sql, values, false),
-                    execute: (sql: string, values: unknown[]) => statement(sql, values, true)
+                    execute: (sql: string, values?: unknown[]) => statement(sql, values, true)
                 });
                 this._logger.debug(`withConnection in pool by host ${this.host}`);
                 let returned: unknown;
@@ -1337,6 +1357,21 @@ export class Pool {
             new Error("The connection of withConnection() takes no more statements: " + why),
             { code: 'MDC_CONNECTION_CLOSED', sent, nodeId: this.id }
         );
+    }
+
+    /**
+     * The error of a statement of withConnection() with values in its text while another
+     * statement of fn is out: that one can change the sql_mode before mysql2 sends this one,
+     * so the check of NO_BACKSLASH_ESCAPES cannot hold. Code MDC_UNSAFE_SQL_MODE
+     * @private
+     */
+    private static _lentModeMayChange(): Error {
+        const error: any = new Error("Another statement of fn is still out on the connection " +
+            "and could change the sql_mode before this one is sent: values written into the " +
+            "SQL text are not safe, so the statement was not sent. Await the statement before " +
+            "it, or use execute()");
+        error.code = 'MDC_UNSAFE_SQL_MODE';
+        return error;
     }
 
     /**

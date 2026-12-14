@@ -159,9 +159,9 @@ export interface ILentConnection {
     readonly nodeId: number,
     // A statement with its values written into the text, as query() of the cluster writes them
     query<T extends QueryResult>(sql: string, values?: QueryValues): Promise<T>,
-    // A statement with its values bound by the server, as execute() of the cluster binds them.
-    // The values go to mysql2 as they are
-    execute<T extends QueryResult>(sql: string, values: unknown[]): Promise<T>
+    // A statement with its values bound by the server, as execute() of the cluster binds them,
+    // with the same check of the values
+    execute<T extends QueryResult>(sql: string, values?: unknown[]): Promise<T>
 }
 
 // How one Pool.withConnection() call went, for the node loop of the cluster. The caller hands

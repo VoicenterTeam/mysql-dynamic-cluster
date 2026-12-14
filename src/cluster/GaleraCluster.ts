@@ -1465,27 +1465,31 @@ export class GaleraCluster {
 
     /**
      * The text of a query() of the fn of withConnection(), with its values written as query()
-     * writes them: the timezone of the cluster, and the refusals of a :name in quotes or
-     * backticks and of values in a comment a server can skip, each with its code. Whether the
-     * values changed the text, for the refusal under NO_BACKSLASH_ESCAPES. What it throws is
-     * the error of the statement
+     * writes them, in the timezone of the cluster, and whether the values changed the text,
+     * for the refusal under NO_BACKSLASH_ESCAPES. The refusals of a :name in quotes or
+     * backticks and of values in a comment a server can skip come back as `refusal`, each
+     * with its code. What a value of the app throws while it is written is thrown as it is, as
+     * query() throws it
      * @param sql MySQL query
      * @param values the values of the statement
      * @private
      */
-    private _lentText(sql: string, values?: QueryValues): { sql: string, valuesInText: boolean } {
+    private _lentText(
+        sql: string, values?: QueryValues
+    ): { sql: string, valuesInText: boolean } | { refusal: Error } {
         if (values && typeof values !== 'string' && !Array.isArray(values)) {
             const quoted = GaleraCluster._namedPlaceholders(sql, values).find(found => found.quoted);
             if (quoted) {
-                throw Object.assign(new Error(`query: the placeholder :${quoted.key} is ` +
-                    `inside quotes or backticks. Write it bare, as = :${quoted.key}`),
-                    { code: 'MDC_QUOTED_PLACEHOLDER' });
+                return { refusal: Object.assign(new Error(`query: the placeholder ` +
+                    `:${quoted.key} is inside quotes or backticks. Write it bare, as = ` +
+                    `:${quoted.key}`), { code: 'MDC_QUOTED_PLACEHOLDER' }) };
             }
         }
         const formatted = this._formatSQL(sql, values);
         const unsafeComment = GaleraCluster._unsafeComment(sql, formatted);
         if (unsafeComment) {
-            throw Object.assign(new Error(unsafeComment), { code: 'MDC_UNSAFE_COMMENT_VALUE' });
+            return { refusal: Object.assign(new Error(unsafeComment),
+                { code: 'MDC_UNSAFE_COMMENT_VALUE' }) };
         }
         return { sql: formatted, valuesInText: formatted !== sql };
     }
