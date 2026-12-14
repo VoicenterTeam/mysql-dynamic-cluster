@@ -819,6 +819,7 @@ describe('an error of a statement', () => {
             const closed = n1.closed();
             let took = 0;
             let later: any;
+            let closedWhileFnRan = false;
 
             const { error } = await settle(cluster.withConnection(async (conn: any) => {
                 await conn.query(CALL);
@@ -829,6 +830,9 @@ describe('an error of a statement', () => {
                 } catch (e) {
                     took = Date.now() - started;
                     later = await conn.query(CALL).catch((next: any) => next);
+                    // destroyed before fn settled, not at the release
+                    await until(() => n1.closed() > closed);
+                    closedWhileFnRan = n1.closed() > closed;
                     throw e;
                 }
             }, { timeout: 300 }));
@@ -838,7 +842,8 @@ describe('an error of a statement', () => {
             expect(took).toBeGreaterThanOrEqual(250);
             expect(took).toBeLessThan(1500);
             // destroyed at once: a later statement of fn is refused, and not sent
-            expect([later.code, later.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
+            expect([later.code, later.sent, closedWhileFnRan])
+                .toEqual(['MDC_CONNECTION_CLOSED', false, true]);
             expect(n2.logins()).toBe(0);
             await until(() => n1.closed() > closed);
             expect(n1.app()).toEqual([DO_0, CALL, CALL, READ]);
