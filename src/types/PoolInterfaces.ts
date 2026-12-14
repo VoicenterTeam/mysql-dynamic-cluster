@@ -142,8 +142,8 @@ export interface IWithConnectionOptions {
     retryNotReady?: boolean,
     // How many nodes the call may try, as for query(). Default errorRetryCount
     maxRetry?: number,
-    // The time limit of each statement of fn in ms, and of the USE and DO 0 before fn. Default
-    // queryTimeout. 0 means none
+    // The time limit in ms of each statement of fn, of the DO 0 before a conn.query() with
+    // values in its text, and of a USE before fn. Default queryTimeout. 0 means none
     timeout?: number,
     // the database the connection is on when fn gets it. Default the one of the pool
     database?: string,

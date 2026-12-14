@@ -1210,6 +1210,9 @@ export class Pool {
                         if (error !== undefined) waiting[0]?.fail(error);
                         waiting.forEach(next => next.go());
                     };
+                    // Failed by an abort, the end of fn or a drop, all of which set closed
+                    // first. The query that asked was never sent, so it gets closed() as the
+                    // held statements do, not the error of the statements that were out
                     const ask: IOutStatement = {
                         fail: () => {
                             if (done) return;
@@ -1272,9 +1275,10 @@ export class Pool {
                             if ('refusal' in written) return refuse(written.refusal);
                             text = written.sql;
                             valuesInText = written.valuesInText;
-                            // A statement still out, or the DO 0 of askSqlMode(), can change
-                            // the sql_mode before mysql2 sends this one. Not held back: a
-                            // later one would overtake it
+                            // A statement still out can change the sql_mode before this one
+                            // runs. So can one held behind the DO 0 of askSqlMode(): the held
+                            // statements all go once it is answered, so this one would go out
+                            // before they are. Not held back: a later one would overtake it
                             if (valuesInText && out.size > 0) {
                                 return refuse(Pool._lentModeMayChange());
                             }
@@ -1290,8 +1294,11 @@ export class Pool {
                             if (done) return;
                             // a held statement, once the connection takes no more
                             if (closed) return fails(closed());
-                            // known by now: from a reply of fn, or from askSqlMode()
-                            if (valuesInText && this._session.noBackslashEscapes(conn)) {
+                            // Known by now, from a reply of fn or from askSqlMode(). An unknown
+                            // one is refused too, should a change ever let one through
+                            const unsafe = !this._session.sqlModeKnown(conn) ||
+                                this._session.noBackslashEscapes(conn);
+                            if (valuesInText && unsafe) {
                                 return fails(Pool._onNode(Pool._unsafeSqlMode(), this.id, false));
                             }
                             out.add(own);

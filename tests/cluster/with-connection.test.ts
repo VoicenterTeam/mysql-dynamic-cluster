@@ -796,6 +796,73 @@ describe('the round trips of a call (#202)', () => {
         expect(n1.app()).toEqual([DO_0]);
     });
 
+    it('1047 on that DO 0 after fn sent a statement: no other node, fn runs once, and the ' +
+        'statements behind it still go', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(DO_0, { replies: NOT_READY });
+        let held: any;
+        const fn = jest.fn(async (conn: any) => {
+            // rows, with no header: the mode stays unknown
+            await conn.query(READ);
+            const [inserted, called] = await Promise.allSettled([insert(conn), conn.query(CALL)]);
+            held = called;
+            throw (inserted as PromiseRejectedResult).reason;
+        });
+
+        const { error } = await settle(cluster.withConnection(fn));
+
+        expect([error.errno, error.sent, error.nodeId]).toEqual([1047, false, 1]);
+        expect(error.nodeErrors).toEqual([]);
+        expect(held.status).toBe('fulfilled');
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect([n2.logins(), n2.app()]).toEqual([0, []]);
+        expect(n1.app().slice(0, 3)).toEqual([READ, DO_0, CALL]);
+    });
+
+    it('packets out of order on that DO 0: the query and the statements behind it were not ' +
+        'sent, and reject as the connection is destroyed. No other node', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(DO_0, 'out of order');
+        const closed = n1.closed();
+        let inFn: any[] = [];
+        const started = Date.now();
+
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            const all = await Promise.allSettled([insert(conn), conn.query(CALL)]);
+            inFn = all.map(one => (one as PromiseRejectedResult).reason);
+            throw inFn[0];
+        }, { timeout: 3000 }));
+
+        expect(inFn.map(one => [one.code, one.sent]))
+            .toEqual([['MDC_CONNECTION_CLOSED', false], ['MDC_CONNECTION_CLOSED', false]]);
+        expect([error.code, error.sent, error.nodeId]).toEqual(['MDC_CONNECTION_CLOSED', false, 1]);
+        expect(Date.now() - started).toBeLessThan(1000);
+        expect(n2.logins()).toBe(0);
+        await until(() => n1.closed() > closed);
+        expect(n1.app()).toEqual([DO_0]);
+    });
+
+    it('a lost connection on that DO 0: the query rejects with it, sent false, the statements ' +
+        'behind it as the connection is destroyed. Told to passive health, no other node',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes({ healthCheck: { interval: LONG } });
+            n1.on(DO_0, 'hangs up');
+            const told = jest.spyOn(cluster.pools[0].status, 'realFailure');
+            let inFn: any[] = [];
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                const all = await Promise.allSettled([insert(conn), conn.query(CALL)]);
+                inFn = all.map(one => (one as PromiseRejectedResult).reason);
+                throw inFn[0];
+            }));
+
+            expect([error.code, error.fatal, error.sent, error.nodeId])
+                .toEqual(['PROTOCOL_CONNECTION_LOST', true, false, 1]);
+            expect([inFn[1].code, inFn[1].sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
+            expect(told).toHaveBeenCalledWith(error, false);
+            expect([n2.logins(), n1.app()]).toEqual([0, [DO_0]]);
+        });
+
     it('an abort while that DO 0 is out: the query and the statements behind it reject with ' +
         'the reason', async () => {
         const { cluster, n1, n2 } = await twoNodes();
