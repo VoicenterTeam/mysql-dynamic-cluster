@@ -116,7 +116,9 @@ interface INode {
     checks: () => number
 }
 
-const listen = async (connections: number): Promise<INode> => {
+// `serverMode`: the sql_mode of the server has NO_BACKSLASH_ESCAPES, so every session starts
+// with it and a reset brings it back
+const listen = async (connections: number, serverMode = false): Promise<INode> => {
     const server: any = (mysql as any).createServer();
     const sockets: any[] = [];
     const got: { id: number, what: string }[] = [];
@@ -145,7 +147,7 @@ const listen = async (connections: number): Promise<INode> => {
         const id = sockets.push(connection);
         // the session of this connection, as a server keeps it
         let session: { vars: Record<string, string>, noBackslashEscapes: boolean } =
-            { vars: {}, noBackslashEscapes: false };
+            { vars: {}, noBackslashEscapes: serverMode };
         const statements = new Map<number, string>();
         // the server class writes no SQL state of its own. A real server does
         let sqlState = 'HY000';
@@ -195,7 +197,7 @@ const listen = async (connections: number): Promise<INode> => {
             }
             if (code !== COM_RESET_CONNECTION) return;
             note(id, 'reset');
-            session = { vars: {}, noBackslashEscapes: false };
+            session = { vars: {}, noBackslashEscapes: serverMode };
             ok();
         });
         // what a test set for sql. True when it took care of the reply
@@ -291,8 +293,8 @@ afterEach(() => jest.restoreAllMocks());
 // has one connection, so the next call on a node gets the connection the call before it
 // had. The health check asks on a connection of its own, and no check runs after the one of
 // connect() unless passive health starts one
-const twoNodes = async (settings: object = {}) => {
-    const [n1, n2] = [await listen(1), await listen(9)];
+const twoNodes = async (settings: object = {}, serverMode = false) => {
+    const [n1, n2] = [await listen(1, serverMode), await listen(9)];
     const cluster: any = createPoolCluster({
         clusterName: 'test',
         hosts: [n1, n2].map((node, index) => ({
@@ -530,6 +532,21 @@ describe('the values of conn.query, written as query() writes them', () => {
     });
 });
 
+describe('the sql_mode of the server', () => {
+    it('NO_BACKSLASH_ESCAPES of every session: the borrow reads it before fn, so the first ' +
+        'statement with values in the text is refused', async () => {
+        const { cluster, n1 } = await twoNodes({}, true);
+
+        const refused = await cluster.withConnection(async (conn: any) => {
+            return conn.query('SELECT ?', ["a'b"]).catch((e: any) => e);
+        });
+
+        expect([refused.code, refused.sent, refused.nodeId])
+            .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
+        expect(n1.app()).toEqual([DO_0]);
+    });
+});
+
 describe('the node loop', () => {
     it('a borrow that failed before anything was sent: fn runs once, on node 2', async () => {
         const { cluster, n1, n2 } = await twoNodes();
@@ -616,6 +633,25 @@ describe('the node loop', () => {
         expect(fn).toHaveBeenCalledTimes(1);
         expect(n2.app()).toEqual([]);
     });
+
+    it('with retryNotReady false fn may catch the 1047 and go on on the same connection',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CALL, { replies: NOT_READY });
+            const closed = n1.closed();
+
+            const value = await cluster.withConnection(async (conn: any) => {
+                const first = await conn.query(CALL).catch((e: any) => e);
+                const [row] = await conn.query(READ);
+                return [first.errno, row.n1];
+            }, { retryNotReady: false });
+
+            expect(value).toEqual([1047, 'NULL']);
+            expect(n2.logins()).toBe(0);
+            // the node answered 1047 on it: destroyed at the release, with no reset
+            await until(() => n1.closed() > closed);
+            expect(n1.app()).toEqual([DO_0, CALL, READ]);
+        });
 
     it('1047 on the second statement: no other node, and the connection is destroyed',
         async () => {
@@ -751,10 +787,20 @@ describe('an error of a statement', () => {
         const told = jest.spyOn(cluster.pools[0].status, 'realFailure');
         const checks = n1.checks();
 
-        const { error } = await settle(cluster.withConnection(callAndRead));
+        let later: any;
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            try {
+                return await callAndRead(conn);
+            } catch (e) {
+                later = await conn.query(CALL).catch((next: any) => next);
+                throw e;
+            }
+        }));
 
         expect([error.code, error.fatal, error.nodeId, error.sent])
             .toEqual(['PROTOCOL_CONNECTION_LOST', true, 1, true]);
+        // destroyed at once: a later statement of fn is refused, and not sent
+        expect([later.code, later.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
         expect(told).toHaveBeenCalledWith(error, false);
         // passive health starts a check at once for a lost connection
         await until(() => n1.checks() > checks);
@@ -772,6 +818,7 @@ describe('an error of a statement', () => {
             n1.on(READ, 'stays silent');
             const closed = n1.closed();
             let took = 0;
+            let later: any;
 
             const { error } = await settle(cluster.withConnection(async (conn: any) => {
                 await conn.query(CALL);
@@ -779,8 +826,10 @@ describe('an error of a statement', () => {
                 const started = Date.now();
                 try {
                     return await conn.query(READ);
-                } finally {
+                } catch (e) {
                     took = Date.now() - started;
+                    later = await conn.query(CALL).catch((next: any) => next);
+                    throw e;
                 }
             }, { timeout: 300 }));
 
@@ -788,6 +837,8 @@ describe('an error of a statement', () => {
                 .toEqual(['PROTOCOL_SEQUENCE_TIMEOUT', 1, true]);
             expect(took).toBeGreaterThanOrEqual(250);
             expect(took).toBeLessThan(1500);
+            // destroyed at once: a later statement of fn is refused, and not sent
+            expect([later.code, later.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
             expect(n2.logins()).toBe(0);
             await until(() => n1.closed() > closed);
             expect(n1.app()).toEqual([DO_0, CALL, CALL, READ]);
