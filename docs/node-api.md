@@ -512,13 +512,15 @@ A Galera node outside the primary component answers `USE` and `DO 0` with 1047 t
 measured on the rig of [testing.md](testing.md#the-galera-rig). When the borrow sends a
 `USE`, the call moves before `fn` runs there, with `sent: false`. On a connection already on
 `database`, which is the usual case since 4.3.1-rc.5, `fn` meets the 1047 at its first
-statement and runs again on the next node. With `retryNotReady: false` the call rejects with
-that 1047 instead, as `query()` does on such a node.
+statement and runs again on the next node. With `retryNotReady: false` that 1047 goes to `fn`
+instead, and the call rejects with it when `fn` rethrows it, as `query()` rejects on such a
+node.
 
 A connection that died while it idled for less than `probeIdle` gets no probe. The first
 statement of `fn` meets it, or the `DO 0` before a `conn.query()` with values in its text.
-The call rejects with that error, such as a lost connection or a timeout, and moves nowhere,
-as `query()` does for a statement sent on such a connection. On 4.3.1-rc.4 the borrow's
+`fn` gets that error, such as a lost connection or a timeout, and the call moves nowhere,
+whatever `fn` settles with. `query()` does not move either for a statement sent on such a
+connection. On 4.3.1-rc.4 the borrow's
 `DO 0` met it, and the call moved before `fn` ran (#202).
 
 When the moves run out, the call rejects with the error of the node tried last, with
@@ -530,6 +532,7 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | Rejection | When |
 | --- | --- |
 | The error of a statement, as mysql2 made it, with `nodeId` and `sent: true` | `fn` rethrew it. Also the 1047 of the first statement when no node is left |
+| The error of the `DO 0` before a `conn.query()` with values in its text, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of that query: the `DO 0` failed, such as with 1047, a lost connection or a timeout, and the query was not sent. Also that 1047 when no node is left. `sent: false` speaks of that query alone: statements of `fn` before it may have run, a `SELECT` of a function that writes too |
 | An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of `execute()` for values it refuses. Also a `TypeError` mysql2 throws at the send, before it wrote anything |
 | `MDC_PACKETS_OUT_OF_ORDER`, with `expected`, `received`, `nodeId` and `sent: true` | The reply of a statement came with a wrong sequence number, see [Packets out of order](#packets-out-of-order) |
 | What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors`. The same for what the `toSqlString()` of a value threw while `conn.query()` wrote it, which `fn` rethrew |
@@ -544,9 +547,12 @@ refuses before any node: a `:name` in quotes or backticks (`MDC_QUOTED_PLACEHOLD
 values that can end a comment a server skips (`MDC_UNSAFE_COMMENT_VALUE`). Under
 `NO_BACKSLASH_ESCAPES`, values in the text are refused with `MDC_UNSAFE_SQL_MODE`, see
 [subsystems/cluster.md](subsystems/cluster.md#values-in-the-text-under-no_backslash_escapes).
-Every OK header keeps that mode up to date. While it is unknown, after the connection was
-opened or reset and before a reply of `fn` with a header, `conn.query()` with values in its
-text sends `DO 0` first, and the statements `fn` sends while that is out wait behind it and go
+Every OK header keeps that mode up to date, and an error reply makes it unknown again: mysql2
+passes on only the error of a batch of `MULTI_STATEMENTS`, so a `SET` of the `sql_mode` before
+the failed statement goes unseen (#202). While the mode is unknown, from the open or reset of
+the connection until a reply with a header, of `fn` or of a `query()` of the pool that had the
+connection since, and after an error reply, `conn.query()` with values in its text sends
+`DO 0` first, and the statements `fn` sends while that is out wait behind it and go
 in call order (#202). A `conn.execute()`, or a `conn.query()` with no values, needs no mode
 and sends no `DO 0`.
 That check holds only with nothing else out on the connection: a statement `fn` sent and did
@@ -572,7 +578,7 @@ anything, rejects the statement the same way.
 | got an error reply, such as 1644 of a `SIGNAL` | the same |
 | got 1047 | destroyed when `fn` settled: a node that is not ready answers no reset |
 | got a lost connection, a timeout, or packets out of order | destroyed at once. Each later statement rejects with `MDC_CONNECTION_CLOSED` |
-| settled while a statement was still out | destroyed, with one `warn` line. The statement rejects with `MDC_CONNECTION_CLOSED` and `sent: true` |
+| settled while a statement was still out | destroyed, with one `warn` line. The statement rejects with `MDC_CONNECTION_CLOSED` and `sent: true`. A `conn.query()` that waits for its `DO 0`, and the statements held behind that, reject with `sent: false`: they were not sent |
 
 Nothing is sent between the statements of `fn`, so its user variables and a transaction it
 opens stay until it settles. Commit a transaction inside `fn`: the reset at the release rolls

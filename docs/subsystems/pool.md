@@ -511,9 +511,13 @@ every other command of the pool. `query()` and
 - **`noBackslashEscapes`.** Since 4.0.0 (#91). `observe()` sets it from
   bit 512 of the last header of a reply (`SERVER_STATUS_NO_BACKSLASH_ESCAPES`)
   and clears it when that header lacks the bit, each time: it is not
-  sticky. The reply to the `USE` of `prepare()` counts too. A reply without
-  a header, rows only or an error, leaves it: mysql2 does not pass on the
-  status flags of the end of the rows. It has three states: on, off and
+  sticky. The reply to the `USE` of `prepare()` counts too. A reply of rows
+  only leaves it: mysql2 does not pass on the status flags of the end of
+  the rows. Since 4.3.1-rc.5 an error reply makes it unknown: mysql2 passes
+  on only the error of a batch of `MULTI_STATEMENTS`, so a `SET` of the
+  `sql_mode` before the failed statement goes unseen, and a
+  `withConnection()` fn goes on on the connection with no reset (#202).
+  It has three states: on, off and
   unknown. A connection seen for the first time has it unknown, and a
   reset makes it unknown again: the session gets the `sql_mode` of the
   server back, and mysql2 does not show the header of the reply to a
