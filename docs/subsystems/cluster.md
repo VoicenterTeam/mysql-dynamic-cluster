@@ -925,10 +925,11 @@ The method has a node loop of its own. `query()` is untouched: the two share
 3. **The loop.** As step 8 of `query()`, a retry skips a node no longer valid
    (#151). Each attempt is `pool.withConnection(fn, options, outcome, format)`,
    with a new `ILentOutcome`. `format` is `_lentText`: `_formatSQL` with the
-   timezone of the cluster, the `MDC_QUOTED_PLACEHOLDER` check of
-   `_namedPlaceholders` and the `MDC_UNSAFE_COMMENT_VALUE` check of
-   `_unsafeComment`, each thrown as the error of the statement, and whether the
-   values changed the text.
+   timezone of the cluster and whether the values changed the text, or
+   `{ refusal }` with the `MDC_QUOTED_PLACEHOLDER` error of
+   `_namedPlaceholders` or the `MDC_UNSAFE_COMMENT_VALUE` error of
+   `_unsafeComment`. What `_formatSQL` throws, such as the throw of a
+   `toSqlString()` of the app, goes through as it is.
 4. **The move.** While `outcome.ran` is unset the borrow failed, and
    `mayTryNextNode(error, outcome, options)` decides as for `query()`. `sent:
    false` moves, a refused login and `MDC_PACKETS_OUT_OF_ORDER` do not. Once
@@ -960,10 +961,17 @@ itself at `debug`.
   rejects. An abort that lands as the borrow resolves gives the unused
   connection back with `giveBack()`.
 - **The lent connection.** A frozen `{ nodeId, query, execute }`. A statement
-  rejects at once while the connection is closed. A `query` with
-  values runs `format`, then refuses with `MDC_UNSAFE_SQL_MODE` when the values
-  changed the text and `_session.noBackslashEscapes(conn)` is true. A refusal
-  gets `sent: false` and `nodeId` and is never sent. Then
+  rejects at once while the connection is closed. An `execute` refuses its
+  values with the `TypeError` of `cluster.execute()` unless they are
+  `undefined`, `null` or an array with no `undefined`, holes included
+  (`includes()`), and no function. A `query` with values runs `format`. A
+  `{ refusal }` refuses. A throw rejects the statement with it as it is, not
+  through the list of errors the statements made, so `fn` rethrowing it counts
+  as an error of `fn`'s own, as `query()` throws it untouched. When the values
+  changed the text it refuses with `MDC_UNSAFE_SQL_MODE` while another
+  statement is out, since that one can change the `sql_mode` first, and when
+  `_session.noBackslashEscapes(conn)` is true. A refusal gets `sent: false`
+  and `nodeId` and is never sent. Then
   `_session.send()` with the per-statement `timeout`, `conn.query({ sql })` or,
   after `_session.executed()`, `conn.execute({ sql, values })` with
   `_boundTimedOut`. `outcome.sent` is true from the first send, and back to

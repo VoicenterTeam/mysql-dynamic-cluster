@@ -421,7 +421,7 @@ withConnection<T>(fn: (conn: ILentConnection) => Promise<T>, options?: IWithConn
 interface ILentConnection {
     readonly nodeId: number;
     query<T extends QueryResult>(sql: string, values?: QueryValues): Promise<T>;
-    execute<T extends QueryResult>(sql: string, values: unknown[]): Promise<T>;
+    execute<T extends QueryResult>(sql: string, values?: unknown[]): Promise<T>;
 }
 interface IWithConnectionOptions {
     signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
@@ -457,8 +457,8 @@ lifetime.
 - `nodeId`, the node the connection belongs to.
 - `query(sql, values?)` writes the values into the text as `cluster.query()` does: in the
   timezone of the cluster, with the same refusals, see below.
-- `execute(sql, values)` sends the statement with mysql2's `execute()`, the values bound by
-  the server, as `cluster.execute()` does.
+- `execute(sql, values?)` sends the statement with mysql2's `execute()`, the values bound by
+  the server, as `cluster.execute()` does, with the same check of the values.
 
 Each resolves with the result alone, as `cluster.query()` and `cluster.execute()` do, not
 with mysql2's `[result, fields]`. A `CALL` that returns rows resolves with an array of its
@@ -498,7 +498,7 @@ The call moves to the next node in two cases only:
 | The first statement of `fn` got 1047 while nothing else was sent, and `retryNotReady` is not `false` | yes: `fn` runs again from the start on the next node |
 | `fn` sent anything else, or a later statement got 1047 | no |
 | `fn` threw or rejected with an error of its own | no |
-| A statement mysql2 refused at once, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
+| A statement refused before it was sent, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
 | The signal aborted | no |
 
 A 1047 means the node did not run the statement, so `fn` can run again on another node.
@@ -521,9 +521,9 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | Rejection | When |
 | --- | --- |
 | The error of a statement, as mysql2 made it, with `nodeId` and `sent: true` | `fn` rethrew it. Also the 1047 of the first statement when no node is left |
-| An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of mysql2 for values it refuses |
+| An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of `execute()` for values it refuses. Also a `TypeError` mysql2 throws at the send, before it wrote anything |
 | `MDC_PACKETS_OUT_OF_ORDER`, with `expected`, `received`, `nodeId` and `sent: true` | The reply of a statement came with a wrong sequence number, see [Packets out of order](#packets-out-of-order) |
-| What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors` |
+| What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors`. The same for what the `toSqlString()` of a value threw while `conn.query()` wrote it, which `fn` rethrew |
 | The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |
 | The reason of the `signal`, as it is | The signal aborted, see below |
 | `Error` with `code: 'MDC_NO_NODE_AVAILABLE'` and `sent: false` | No node is valid |
@@ -536,9 +536,19 @@ values that can end a comment a server skips (`MDC_UNSAFE_COMMENT_VALUE`). Under
 `NO_BACKSLASH_ESCAPES`, which the borrow reads before `fn` and every OK header of `fn` keeps
 up to date, values in the text are refused with `MDC_UNSAFE_SQL_MODE`, see
 [subsystems/cluster.md](subsystems/cluster.md#values-in-the-text-under-no_backslash_escapes).
-`conn.execute()` hands its values to mysql2 as they are. mysql2 throws at once for values
-that are not an array, or that hold `undefined` or a function, and the statement rejects with
-that `TypeError` and `sent: false`.
+That check holds only with nothing else out on the connection: a statement `fn` sent and did
+not await yet can change the `sql_mode` before mysql2 sends the next one. So `conn.query()`
+with values in the text is also refused with `MDC_UNSAFE_SQL_MODE` while another statement of
+`fn` is still out, with a message that says so. It is not held back until that one settles,
+since a later statement would then overtake it. Await the statement before it. What a
+`toSqlString()` of a value throws while the text is written comes back as it is, as from
+`query()`: no `sent`, no `nodeId`.
+`conn.execute()` checks its values as `cluster.execute()` does. Values that are not
+`undefined` or `null` must be an array with no `undefined` in it, a hole included, and no
+function. Other values reject with the `TypeError` `execute: values must be an array, with no
+undefined and no function in it`, `sent: false` and `nodeId`, and nothing is sent: mysql2
+would send the prepare for a hole. A `TypeError` mysql2 throws at the send, before it wrote
+anything, rejects the statement the same way.
 
 ### What happens to the connection
 
