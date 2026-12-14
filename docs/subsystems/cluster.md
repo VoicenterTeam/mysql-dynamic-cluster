@@ -487,6 +487,10 @@ Only the `signal` option bounds the whole call.
 | anything from a pool that left `sent` unset | no, unless errno 1047 |
 | anything, once the signal of the query aborted | no, checked before every other row |
 
+`withConnection()` decides its moves with the same function: before `fn` runs, an error of
+the borrow goes through these rows as it is. Once `fn` ran, only the 1047 of its first
+statement can move it, see [`withConnection()`](#withconnection).
+
 A refused login is the same on every node: Galera replicates the accounts,
 and a lockout policy counts each new login. The list is not the one the
 health check keeps in `PoolStatus`, which also has errors that differ from
@@ -894,6 +898,111 @@ names the mode and `execute()`. Always: there is no setting.
 - The bit of each later OK header is read again: one without it lets
   values through again. A reply of rows leaves the state as it was.
 
+## `withConnection()`
+
+`withConnection` and `_lentText` in
+[src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts), at the end of the class,
+and `Pool.withConnection` in [src/pool/Pool.ts](../../src/pool/Pool.ts), at the end of its
+class. Since 4.3.1-rc.4 (#199). The contract for the app is in
+[../node-api.md](../node-api.md#withconnectionfn-options); this section is how it is built.
+
+Signature:
+`withConnection<T>(fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions): Promise<T>`.
+The types are in [src/types/PoolInterfaces.ts](../../src/types/PoolInterfaces.ts), with
+`ILentOutcome`, the internal object `Pool.withConnection` fills.
+
+The method has a node loop of its own. `query()` is untouched: the two share
+`_getActivePools`, `_maxRetryCount`, `mayTryNextNode`, `_fromNode`, `_listEarlier` and
+`_failureText`, not the loop.
+
+1. **Refusals before any node**, each with `sent: false` and one failed
+   `query.duration` record: `fn` that is no function, a `signal` that is no
+   signal (`_isAbortSignal`), a negative `timeout`. An aborted signal rejects
+   with its reason. `maxRetry` defaults to `_errorRetryCount`.
+2. **Service and nodes**, as steps 3 to 5 of `query()`: the lookup of a
+   `serviceName`, `_getActivePools(serviceId)`, `_maxRetryCount`. No Redis at
+   any point. `MDC_NO_NODE_AVAILABLE` gets `sent: false`.
+3. **The loop.** As step 8 of `query()`, a retry skips a node no longer valid
+   (#151). Each attempt is `pool.withConnection(fn, options, outcome, format)`,
+   with a new `ILentOutcome`. `format` is `_lentText`: `_formatSQL` with the
+   timezone of the cluster, the `MDC_QUOTED_PLACEHOLDER` check of
+   `_namedPlaceholders` and the `MDC_UNSAFE_COMMENT_VALUE` check of
+   `_unsafeComment`, each thrown as the error of the statement, and whether the
+   values changed the text.
+4. **The move.** While `outcome.ran` is unset the borrow failed, and
+   `mayTryNextNode(error, outcome, options)` decides as for `query()`. `sent:
+   false` moves, a refused login and `MDC_PACKETS_OUT_OF_ORDER` do not. Once
+   `fn` ran, the only move is `outcome.notReady`, the 1047 of the first
+   statement with nothing else sent, and `mayTryNextNode(outcome.notReady,
+   outcome, options)` still reads `retryNotReady` and the signal. Anything
+   else that `fn` settled with ends the loop.
+5. **Success.** The pin update of `_queryRequest`, written again here. A
+   failed update is one `warn` line, and the call keeps its result. Then one
+   `query.duration` record with source `pool`, and the value of `fn`.
+6. **Failure.** An abort rejects with the reason as it is. Else the error of
+   the node tried last, with `nodeErrors` through `_listEarlier`, unless
+   `outcome.own` says `fn` rejected with an error of its own: that one goes
+   back untouched, with no `nodeId` and no lists. One `query.duration` record
+   with the error, a falsy one as `{}`.
+
+Each failed attempt is one log line: `withConnection failed in pool <name>:
+<message> (code ..., errno ...)` at `error`, an abort and an error of `fn`
+itself at `debug`.
+
+`Pool.withConnection` does one attempt:
+
+- **The borrow.** `_borrow.take({ signal, target }, borrowed, timing)` with
+  `target` `{ database, timeout, valuesInText: true }`. So the prepare step of
+  the borrow sends `DO 0` when the `sql_mode` of the connection is unknown,
+  before `fn` gets it: no step of the pool may run between the statements of
+  `fn`, since a reset there would wipe its user variables or an open
+  transaction. An error of the borrow is recorded, gets `sent: false` and
+  rejects. An abort that lands as the borrow resolves gives the unused
+  connection back with `giveBack()`.
+- **The lent connection.** A frozen `{ nodeId, query, execute }`. A statement
+  rejects at once while the connection is closed. A `query` with
+  values runs `format`, then refuses with `MDC_UNSAFE_SQL_MODE` when the values
+  changed the text and `_session.noBackslashEscapes(conn)` is true. A refusal
+  gets `sent: false` and `nodeId` and is never sent. Then
+  `_session.send()` with the per-statement `timeout`, `conn.query({ sql })` or,
+  after `_session.executed()`, `conn.execute({ sql, values })` with
+  `_boundTimedOut`. `outcome.sent` is true from the first send, and back to
+  false when mysql2 throws at the send of the only statement; that statement
+  rejects with the throw, `sent: false`. After the first send
+  `_session.used(conn)` marks the session dirty on no known database.
+- **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,
+  goes to `_status.realFailure(error, false)`, and rejects the statement. A
+  1047 of the first statement, with nothing else sent and `retryNotReady` not
+  `false`, becomes `outcome.notReady` and closes the connection. An error
+  `isBroken()` reads as broken, fatal or `PROTOCOL_SEQUENCE_TIMEOUT`, closes it,
+  fails the other statements out with `MDC_CONNECTION_CLOSED` and `sent: true`,
+  and drops it at once.
+- **Packets out of order.** `_borrow.watch()` from the arrival of the
+  connection until it goes back. The borrow drops the connection, and every
+  statement out rejects with the `MDC_PACKETS_OUT_OF_ORDER` error, `sent:
+  true`. The later reply of mysql2 is not passed on.
+- **An abort while `fn` runs.** The attempt settles first, then the
+  statements out reject with the reason, the connection closes with the
+  reason as the error of each later statement, and `_borrow.drop(conn)` runs
+  with no error argument. `drop()` of ServerFlags hands its argument to
+  `stream.destroy()`, and a reason that is no `Error`, such as a string, would
+  throw inside the socket handler of mysql2. No `realFailure()`.
+- **`fn` settles.** The connection closes, and every later call rejects with
+  `MDC_CONNECTION_CLOSED` and `sent: false`. A statement still out logs one
+  `warn` line and rejects with `MDC_CONNECTION_CLOSED` and `sent: true`. Its
+  promise is marked handled, since `fn` did not wait for it. Then the
+  connection is dropped. Otherwise
+  `_borrow.giveBack(conn)`: `SessionState.release()` resets a dirty
+  connection, drops one the node answered 1047 on and leaves a dropped one
+  alone. Then the attempt rejects with `outcome.notReady` when it is set,
+  resolves with the value of `fn`, or rejects with what `fn` rejected with;
+  `outcome.own` is set when that is no error a statement rejected with.
+- **Metrics.** One `Metrics.recordOperation` per attempt, with `step` and
+  `waitSeconds` from `timing`. The step is `statement` from the moment `fn`
+  is called. No `sql`, so no `db.operation.name`, and no slow-query warning:
+  the time is the one of `fn`. No new Metrics method, see
+  [metrics.md](./metrics.md#adding-a-new-metric).
+
 ## Public API summary
 
 | Member | Source | Notes |
@@ -911,8 +1020,9 @@ names the mode and `execute()`. Always: there is no setting.
 | `failWaiting(nodeId, error): number` | [`failWaiting`](../../src/cluster/GaleraCluster.ts) | Since 4.0.0. Fails the requests that wait for a connection of one node. |
 | `getPoolStats(): INodePoolStats[]` | [`getPoolStats`](../../src/cluster/GaleraCluster.ts) | Since 4.0.0. Used, idle and waiting connections per node. |
 | `nodes(): INodeInfo[]` | [`nodes`](../../src/cluster/GaleraCluster.ts) | Since 4.0.0. A snapshot of the nodes as plain objects. A node has `checkError` when its last health check did not get its answer. |
+| `withConnection<T>(fn, options?)` | [`withConnection`](../../src/cluster/GaleraCluster.ts) | Since 4.3.1-rc.4 (#199). Runs `fn` with one connection of one node, with the node choice, moves, time limit, metrics and passive health of `query()`, see [`withConnection()`](#withconnection). |
 
-The last six rows are the node API. Its contract, errors and examples are in
+The last seven rows are the node API. Its contract, errors and examples are in
 [../node-api.md](../node-api.md).
 
 `getConnection()` reads its options in this order: `exclude`, then `signal`,

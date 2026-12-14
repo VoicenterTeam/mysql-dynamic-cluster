@@ -480,7 +480,8 @@ the block nor one in the pool of a node without it.
 Added in 4.0.0. A check sees a node once every `interval`. The
 queries of the app see it all the time. With `passive: true`, the default of
 the block, four kinds of error move the node between two checks. They are
-the errors of a query, a transaction or a `getConnection()` of the app,
+the errors of a query, a transaction or a `getConnection()` of the app, and
+since 4.3.1-rc.4 those of the statements `fn` of a `withConnection()` sends,
 never those of a check.
 
 1. **A connection was refused.** The node answered and said no. The node
@@ -1158,6 +1159,7 @@ after any pass, and the next failed check is the first of `fall`.
 | `POOL_NOT_CONNECTED`, the time limit of the package around a reset (`resetTimeout`), `MDC_NODE_DOWN`, an error passed to `failWaiting()` | The package or the app made it, whatever `code` and `fatal` it carries |
 | The abort of a `getConnection()` | The app gave the call up, whatever the reason of the signal reads like. A connection that then cannot be opened still counts, as the attempt was made |
 | An error on a connection the app took with `getConnection()` | The app owns that connection. The package does not see what it runs into |
+| What the `fn` of a `withConnection()` throws itself, the abort of its signal, and the connection the package destroys because `fn` settled with a statement out | The app made them, or the package did. The errors of the statements of `fn` count, as those of a query do (#199) |
 
 **A server at its connection limit stays in rotation.** The server
 refuses every new connection with 1040 and goes on answering on the ones

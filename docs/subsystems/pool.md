@@ -564,6 +564,18 @@ every other command of the pool. `query()` and
   `prepare()` still resets a connection that is dirty when it is drawn,
   bounded the same way and with `sent: false` when that fails, but the
   release of a lent connection leaves none such.
+- **A connection of `withConnection()`.** Since 4.3.1-rc.4 (#199). The
+  borrow gets it ready as for a `query()` with values in its text, `DO 0`
+  included, before `fn` gets it. Then nothing of the pool is sent between
+  the statements of `fn`: `prepare()` would reset a dirty connection and wipe
+  the user variables or the transaction of `fn`. Each statement of `fn` goes
+  through `send()` and `observe()`, and a bound one through `executed()`, as
+  for `query()`. After the first one, `used()` marks the session dirty on no
+  known database, without the closes of `lend()`: the replies of `fn` keep
+  `noBackslashEscapes` up to date, and `fn` may run its `execute` again. So
+  the release resets it, or drops it after a 1047, and the next statement of
+  the pool sends `USE`. A `fn` that sent nothing leaves the session as the
+  borrow left it. See [cluster.md](./cluster.md#withconnection).
 - **A cap on statements.** `resetAfterStatements` (1000 by default): every
   reply counts, through `observeDatabase()`, and the one that reaches the
   cap makes the connection dirty, so its release resets it and the count
@@ -580,8 +592,9 @@ every other command of the pool. `query()` and
 
 [src/pool/Borrow.ts](../../src/pool/Borrow.ts). Since 4.0.0 (#93, #94).
 The one place a connection of the pool is taken and given back: `query()`,
-its `execute` form, `multiStatementQuery()` and `getConnection()` all go
-through it, and no other code takes or releases a pooled connection.
+its `execute` form, `multiStatementQuery()`, `getConnection()` and, since
+4.3.1-rc.4, `withConnection()` all go through it, and no other code takes or
+releases a pooled connection.
 
 Taking, `take(options, outcome, timing)`. `options` is `ITakeOptions` of
 Borrow.ts, `{ signal?, target?, probe? }`, internal and in no public type;
@@ -664,8 +677,10 @@ has a numeric `expected` and `received` when a packet comes with an
 unexpected sequence number, prints it, and goes on, often until the
 timeout of the statement. `watch(connection, outOfOrder)` puts one
 listener on the connection, during the probe, the reset and `USE`, the
-statement of `query()` or `execute()`, the reset of `giveBack()`, and the
-whole time a connection is lent. The listener drops the connection with the warning as the error of
+statement of `query()` or `execute()`, the reset of `giveBack()`, the
+whole time a connection is lent, and the whole time the `fn` of
+`withConnection()` holds one, where every statement out rejects with the
+`MDC_PACKETS_OUT_OF_ORDER` error. The listener drops the connection with the warning as the error of
 its socket, so a command still out on it fails with that warning, and
 `outOfOrder` gets an `Error` with code `MDC_PACKETS_OUT_OF_ORDER`,
 `expected`, `received` and `nodeId`. `query()` fails the call with it at
@@ -1025,6 +1040,23 @@ API:
   The steps of `connect()` above did not change, and no line number of the
   references above moved.
 
+Added in 4.3.1-rc.4 (#199), at the end of the class, for `withConnection()`
+of the node API:
+
+- `withConnection(fn, options, outcome, format)` does one attempt of
+  `GaleraCluster.withConnection()`: the borrow with `valuesInText: true`,
+  `fn` with a frozen `ILentConnection`, every statement through the session,
+  and the release once `fn` settled. It fills `outcome`, an `ILentOutcome`
+  with `sent`, `aborted`, `ran`, `notReady` and `own`, for the node loop of
+  the cluster, and records one `operation.duration` per attempt. `format` is the
+  `_lentText` of the cluster. See
+  [cluster.md](./cluster.md#withconnection), where its steps are.
+- `_lentClosed(why, sent)` makes the `MDC_CONNECTION_CLOSED` error of a
+  statement on a connection that takes none any more, with `nodeId`.
+- `_onNode(error, nodeId, sent)`, static, writes `nodeId` and `sent` on the
+  error of a statement, and leaves a frozen error or one that is no object
+  as it is.
+
 ### A signal on getConnection
 
 `GaleraCluster.getConnection()` hands the `signal` of its options to
@@ -1126,6 +1158,7 @@ the waiting requests reject with it as before.
 | `holdsOpenCheckConnection` | getter returning `boolean`, `@internal`: only `PoolStatus` reads it | [`holdsOpenCheckConnection`](../../src/pool/Pool.ts) |
 | `checkQuery<T>(sql, keeps?, asked?)` | `(sql: string, keeps?: (error: any) => boolean, asked?: { drop?: () => void }) => Promise<T>` | [`checkQuery`](../../src/pool/Pool.ts) |
 | `dropCheckConnection()` | `() => void`, `@internal`: a hook for tests, no caller in the package | [`dropCheckConnection`](../../src/pool/Pool.ts) |
+| `withConnection<T>(fn, options, outcome, format)` | `=> Promise<T>`, one attempt of `GaleraCluster.withConnection()` | [`withConnection`](../../src/pool/Pool.ts) |
 
 Consumers normally talk to `GaleraCluster`, not to `Pool` directly;
 the cluster picks a healthy pool via its routing logic and then

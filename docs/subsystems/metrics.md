@@ -79,9 +79,9 @@ and rates come from the count, errors from the `error.type` attribute.
 
 | Metric | One record per | Recorded in |
 |---|---|---|
-| `mysql_dynamic_cluster.operation.duration` | Query attempt in one pool. A transaction (`multiStatementQuery`) is one record. Health checks count too: the legacy check runs through `Pool.query`, and `Pool.checkQuery` records the attempt of a check on the check connection the same way. The ping of an idle pooled connection is no query attempt and no record. | [src/pool/Pool.ts](../../src/pool/Pool.ts) |
-| `mysql_dynamic_cluster.connection.wait_time` | Query attempt of `Pool.query`: the time it waited for a connection, see [The step and the wait of an attempt](#the-step-and-the-wait-of-an-attempt). | [src/pool/Pool.ts](../../src/pool/Pool.ts) |
-| `mysql_dynamic_cluster.query.duration` | `GaleraCluster.query` call, including the cache lookup and every retry. | [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts) |
+| `mysql_dynamic_cluster.operation.duration` | Query attempt in one pool. A transaction (`multiStatementQuery`) is one record. Health checks count too: the legacy check runs through `Pool.query`, and `Pool.checkQuery` records the attempt of a check on the check connection the same way. The ping of an idle pooled connection is no query attempt and no record. Each node a `withConnection()` call tries is one record, the time of its `fn` included. | [src/pool/Pool.ts](../../src/pool/Pool.ts) |
+| `mysql_dynamic_cluster.connection.wait_time` | Query attempt of `Pool.query`, and attempt of `Pool.withConnection`: the time it waited for a connection, see [The step and the wait of an attempt](#the-step-and-the-wait-of-an-attempt). | [src/pool/Pool.ts](../../src/pool/Pool.ts) |
+| `mysql_dynamic_cluster.query.duration` | `GaleraCluster.query` call, including the cache lookup and every retry. `GaleraCluster.withConnection` call, every node it tried and the time of `fn` included. | [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts) |
 | `mysql_dynamic_cluster.cache.lookup.duration` | Redis cache lookup on the normal query path. | [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts) |
 | `mysql_dynamic_cluster.health_check.duration` | Finished health check of one node, see [Health-check metric](#health-check-metric). | [src/pool/PoolStatus.ts](../../src/pool/PoolStatus.ts) |
 
@@ -117,6 +117,13 @@ Both cover every attempt of `Pool.query`: those of `query()` and
 cover `Pool.checkQuery`, the check on the check connection of a node with a
 `healthCheck` block, or `multiStatementQuery()`. Their operation records
 have no step, and they record no wait. `getConnection()` records neither.
+
+Since 4.3.1-rc.4 (#199) an attempt of `withConnection()` records both too,
+from the same `timing` of the borrow: `queue`, `probe` or `prepare` when the
+borrow failed, and `statement` from the moment `fn` is called, whether or
+not `fn` sends anything. Its records carry no SQL, so no
+`db.operation.name`, on `operation.duration` and on `query.duration` alike:
+`fn` may send any statements. The time of `fn` counts in both.
 
 `recordOperation` records both, from the fields `step` and `waitSeconds`
 of `IOperationMetricOptions`, see [Adding a new metric](#adding-a-new-metric).

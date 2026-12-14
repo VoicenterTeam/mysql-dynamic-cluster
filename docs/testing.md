@@ -48,6 +48,7 @@ tests/
     node-api.test.ts             # Node API over fake pools: getConnection, failWaiting, getPoolStats, nodes
     node-api-public.test.ts      # Node API through createPoolCluster, before connect()
     node-api-loopback.test.ts    # Node API with the real mysql2 against its server class on loopback, getConnection with a signal included
+    with-connection.test.ts      # withConnection() (#199), real mysql2 on loopback with a fake node that keeps the user variables of each session: a CALL and the SELECT of its OUT parameter on one connection, the reset at release and USE after it, execute binding, a value mysql2 refuses at once (sent false, no move), the values of conn.query in the timezone of the cluster and its refusals (quoted :name, unsafe comment, NO_BACKSLASH_ESCAPES set by fn, and the one of every session of a server, which the borrow reads before fn); the moves: a refused connection and a failed USE move, a refused login does not, 1047 on the first statement runs fn again on node 2, on the second one does not, nor with retryNotReady false, where fn may go on on the same connection, nor an error of fn; the last node's error with nodeErrors, maxRetry, the pin update; 1644 released after its reset, a lost connection and a statement past its timeout destroyed at once, the first told to passive health, the timeout of each statement, packets out of order; a call after fn settled, a statement still out then, no unhandled rejection; an abort while fn runs with a string reason (the destroy gets no argument), in the queue, as the borrow resolves, before the call; the refusals before any node; the metric records
     node-down-queue.test.ts      # A node that goes down fails the calls that wait for its connections (#98), createPoolCluster over a fake mysql2: a query() or execute() that waits at node 1 runs at node 2, with its onStep and onTiming; with maxRetry 1 each call rejects with an MDC_NODE_DOWN of its own; getConnection() rejects with it and asks no other node
     get-connection-signal.test.ts # getConnection({ signal }) over fake pools: what counts as a signal, already aborted, the reason, nodeId
     ready.test.ts                # cluster.ready: pass, fail, never rejects, one promise per connect(); connect() as before
@@ -107,7 +108,7 @@ tests/
     disconnect-reset.test.ts     # disconnect() while a reset is out (#193), real mysql2 on loopback: the pool ends once a slow reset is answered, its statements closed and then the logout, with no release event after pool_disconnected; within resetTimeout for one never answered; a query meanwhile fails with Pool is closed. and is not sent, also with a free connection; a call that waits fails at once, and gets no new connection when a reset destroys a connection; at once with no reset out. The lasting 'error' listener: the closes of a reset that starts during the wait and is answered after end(), and two closes of a statement on a connection the app holds across disconnect(), throw nothing and are debug lines
   toolchain/
     compiler.test.ts             # The compiler parses the syntax zod 4 needs; every import resolves through exports maps
-    declarations.test.ts         # The built declarations export the node API types and the types of onTiming, and type the healthCheck block, checked by compiling an app
+    declarations.test.ts         # The built declarations export the node API types, the types of onTiming and of withConnection, and type the healthCheck block, checked by compiling an app
   utils/
     logger.test.ts               # Logger: levels, console default, app-supplied logger
     logger-injection.test.ts     # A logger passed to createPoolCluster
@@ -126,6 +127,7 @@ tests/
     double-write.test.ts         # #87: write_then_fail() and write_then_sleep() (timeout 1000) reject and leave one row each
     left-open-transaction.test.ts # #90, #93: a transaction left open by a query or by a getConnection() caller is gone for the next caller, its row lock free
     dead-connection.test.ts      # #93: a pooled connection whose path went silent is replaced after 1 s idle, the write runs once on a new connection
+    with-connection.test.ts      # #199: withConnection() reads OUT parameters of a real procedure through CALL and SELECT @x, the next caller sees neither @x nor the transaction fn left open, a write runs once, and a node isolated with gmcast.isolate=1 hands fn to another node within one call
   loads/
     load.test.ts                 # Manual load harness; ignored by jest config (stale)
 ```
@@ -174,6 +176,7 @@ Each suite in `tests/galera` runs a cluster with the package's default settings,
 | `bound-values.test.ts` | Hostile strings under the default mode, `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`; `query()` with values refused on a new connection of a node whose global `sql_mode` has `NO_BACKSLASH_ESCAPES` (restored after); cluster hashing as root. | See #91. |
 | `comment-values.test.ts` | A value holding `*/` inside `/*+ */`, after a select item and in a hint, and inside `/*!99999 */`; the same after a comment nested in `/*!99999 */`; a `/*` value in `/*!99999 */` and a `*/` value after it; `/*!? , ? AS b */` with the version `99999` as a value; a `'/*'` in `/*!99999 */` and a `'y */'` string of the app after it, with a value that holds neither. The text `query()` would send, through mysql2 on a connection of its own, then `query()` itself. | The server ends the comment inside a value: the raw text returns the column the values added. `query()` refuses the same values with `MDC_UNSAFE_COMMENT_VALUE`, with `?` and with `:name`, and `MAX_EXECUTION_TIME(:ms)` with a number still runs (#134). |
 | `rig.test.ts` | Connect to the three nodes. | Smoke test of the rig: every node valid and answering, `wsrep_cluster_size` 3, nothing logged as an error. |
+| `with-connection.test.ts` | `withConnection()` with three procedures: `lent_twice(a, OUT b)`, `lent_write(w, OUT id)` and `lent_write_then_fail()`. Then `gmcast.isolate=1` on the node the cluster asks first, after a `query('DO 0')` left its connection clean with a known `sql_mode`, and `isolate=0` at the end. | The OUT parameter reads back through `execute` and through `query` with values. After the release the next caller on that connection has no `@x`, no open transaction, and another session takes the row lock `fn` held at once. A `SIGNAL` after a write, and a write before a failed statement, leave one row with `sent: true` and no other node. The isolated node answers the first statement of `fn` with 1047 and `fn` runs again on another node in under 1 s (#199). Such a node answers `USE` and `DO 0` with 1047 as well, which a borrow would meet first. |
 
 jest runs the files side by side, and a suite that isolates a node would break one that counts the nodes. `describeRig` in `support.ts` takes a lock (a directory next to the env file) before the hooks of its block and gives it back after them, so the suites run one at a time whatever `--maxWorkers` says. A lock whose process is gone is taken over. `node-drops-out.test.ts` sets `isolate=0` and waits for the node to be Synced in its `afterAll`, also when a test failed, so the next suite gets three nodes.
 
@@ -185,7 +188,7 @@ Measured on the shared CI machine before the 4.0.0 release, three runs in a row,
 | 2 | 59 s | 24 s | 3 s |
 | 3 | 49 s | 24 s | 2 s |
 
-Most of the jest time is `node-drops-out.test.ts` (about 12 s: 6 s until the node sees it is out, 5 s until it is Synced again) and the 3.5 s of `write_then_sleep()`.
+Most of the jest time is `node-drops-out.test.ts` (about 12 s: 6 s until the node sees it is out, 5 s until it is Synced again) and the 3.5 s of `write_then_sleep()`. `with-connection.test.ts` (#199) adds about 14 s the same way: one node isolated, and back.
 
 ## Prerequisites for integration suites
 

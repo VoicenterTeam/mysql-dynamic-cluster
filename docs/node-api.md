@@ -3,13 +3,14 @@
 `cluster.query()` picks a node, runs one statement and gives the connection back. Some apps
 need more than that. They hold a connection over several statements, choose the node
 themselves, or want to know which nodes are up. Before this API such an app had to reach into
-`cluster.pools`, which is internal and can change in any release. These six members of
+`cluster.pools`, which is internal and can change in any release. These members of
 `GaleraCluster` are the supported way.
 
 | Member | What it does |
 | --- | --- |
 | [`nodes()`](#nodes) | Lists the nodes with their id, validity, load score and the error of their last health check. |
 | [`getConnection(options?)`](#getconnectionoptions) | Takes one connection of the best node, probed when it was idle. The cluster resets it at `release()`. |
+| [`withConnection(fn, options?)`](#withconnectionfn-options) | Runs `fn` with one connection of one node, with the node choice, moves, time limit, metrics and passive health of `query()`. Since 4.3.1-rc.4. |
 | [`ready`](#ready) | Tells when every node finished its first connect, and how. |
 | [`firstReady`](#firstready) | Tells when the first node passed its first connect. |
 | [`getPoolStats()`](#getpoolstats) | Counts used, idle and waiting connections per node. |
@@ -19,12 +20,13 @@ themselves, or want to know which nodes are up. Before this API such an app had 
 
 Source: [src/cluster/GaleraCluster.ts](../src/cluster/GaleraCluster.ts) and the members at the
 end of [src/pool/Pool.ts](../src/pool/Pool.ts). The types are in
-[src/types/NodeInterfaces.ts](../src/types/NodeInterfaces.ts) and the package exports them:
+[src/types/NodeInterfaces.ts](../src/types/NodeInterfaces.ts), those of `withConnection()` in
+[src/types/PoolInterfaces.ts](../src/types/PoolInterfaces.ts), and the package exports them:
 
 ```ts
 import type {
     IGetConnectionOptions, IClusterConnection, INodeInfo, INodePoolStats, INodeReadyResult,
-    INodeCheckError
+    INodeCheckError, ILentConnection, IWithConnectionOptions
 } from '@voicenter-team/mysql-dynamic-cluster';
 ```
 
@@ -410,6 +412,179 @@ try {
     connection.release();
 }
 ```
+
+## `withConnection(fn, options?)`
+
+```ts
+withConnection<T>(fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions): Promise<T>
+
+interface ILentConnection {
+    readonly nodeId: number;
+    query<T extends QueryResult>(sql: string, values?: QueryValues): Promise<T>;
+    execute<T extends QueryResult>(sql: string, values: unknown[]): Promise<T>;
+}
+interface IWithConnectionOptions {
+    signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
+    database?: string; serviceId?: number; serviceName?: string
+}
+```
+
+Since 4.3.1-rc.4 (#199). It takes one connection of one node, calls `fn` with it, and gives
+it back once the promise `fn` returned settled. The call settles with what `fn` settled with.
+Every statement `fn` sends through `conn` runs on that connection, in one session. That is
+what a stored procedure with an OUT parameter needs: the value is a user variable of the
+session that ran the `CALL`, and only a `SELECT` on the same connection reads it.
+
+```ts
+const total = await cluster.withConnection(async conn => {
+    await conn.execute('CALL order_total(?, @total)', [orderId]);
+    const [row] = await conn.query('SELECT @total AS total');
+    return row.total;
+}, { signal: AbortSignal.timeout(5000) });
+```
+
+`getConnection()` gives the same one connection, but nothing of `query()` around it, see
+[What the cluster does with the connection](#what-the-cluster-does-with-the-connection).
+`withConnection()` keeps the choice of node, the moves to another node, the time limit of a
+statement, the `USE`, the reset at release, the metrics and passive health. `fn` never gets
+the connection of mysql2: no stream, no `release()`, no `destroy()`. The cluster owns its
+lifetime.
+
+### The connection fn gets
+
+`conn` is a frozen object with three members:
+
+- `nodeId`, the node the connection belongs to.
+- `query(sql, values?)` writes the values into the text as `cluster.query()` does: in the
+  timezone of the cluster, with the same refusals, see below.
+- `execute(sql, values)` sends the statement with mysql2's `execute()`, the values bound by
+  the server, as `cluster.execute()` does.
+
+Each resolves with the result alone, as `cluster.query()` and `cluster.execute()` do, not
+with mysql2's `[result, fields]`. A `CALL` that returns rows resolves with an array of its
+result sets and the OK header at its end, as with `cluster.query()`.
+
+Await each statement before the next. mysql2 runs the statements of one connection one after
+another, and one sent while another is out waits behind it, inside its own time limit.
+
+### Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `signal` | none | Ends the call when it aborts, see [The signal](#the-signal-of-withconnection). `null` counts as none. |
+| `retryNotReady` | `true` | Run `fn` again on the next node after its first statement got 1047, see [Which node](#which-node-of-withconnection). `false`: the 1047 goes to `fn` as any other error. |
+| `maxRetry` | `errorRetryCount` | How many nodes the call may try, as for `query()`. |
+| `timeout` | `queryTimeout` | The time limit of each statement of `fn`, in ms, and of the `USE` and `DO 0` before `fn`. Not of the whole call. `0` means none. |
+| `database` | the one of the pool | The database the connection is on when `fn` gets it. |
+| `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
+
+There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
+
+### Which node of withConnection
+
+The nodes come in the order of `query()`: the pinned node of the service first when it is
+valid, then the valid nodes by load score, at most `maxRetry` of them. The connection is taken
+as for `query()`: the queue of mysql2, the probe of an idle connection, the reset of a dirty
+one, a `USE` when it is on another database, and a `DO 0` when its `sql_mode` is unknown.
+The check of `NO_BACKSLASH_ESCAPES` below needs that mode before `fn` runs.
+
+The call moves to the next node in two cases only:
+
+| What happened | Next node |
+| --- | --- |
+| The borrow failed before anything was sent: no connection, a probe, the reset, the `USE` or the `DO 0` failed. `sent: false` | yes, `fn` never ran |
+| A refused login, errno 1045, 1698, 1044, 3118, 3955 or 1130 | no, as for `query()`: every node of the cluster refuses the same way |
+| Packets out of order during the borrow | no, as for `query()` |
+| The first statement of `fn` got 1047 while nothing else was sent, and `retryNotReady` is not `false` | yes: `fn` runs again from the start on the next node |
+| `fn` sent anything else, or a later statement got 1047 | no |
+| `fn` threw or rejected with an error of its own | no |
+| A statement mysql2 refused at once, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
+| The signal aborted | no |
+
+A 1047 means the node did not run the statement, so `fn` can run again on another node.
+After that 1047, `conn` takes no more statements: each later one rejects with
+`MDC_CONNECTION_CLOSED`. Once `fn` settled, the call goes on to the next node whatever `fn`
+settled with, also when it caught the 1047 and resolved. Write `fn` so that it can run twice
+from the start. With `retryNotReady: false` the call never moves after `fn` ran.
+
+A Galera node outside the primary component answers the `USE` and the `DO 0` of the borrow
+with 1047 too, as measured on the rig of [testing.md](testing.md#the-galera-rig). When the
+borrow sends one of them, the call moves before `fn` runs there, with `sent: false`. `fn`
+meets the 1047 itself only on a connection that needs neither.
+
+When the moves run out, the call rejects with the error of the node tried last, with
+`nodeErrors`, as `query()` does, see [subsystems/cluster.md](subsystems/cluster.md#9-aggregated-failure--stale-while-down).
+`fn` runs at most once per node.
+
+### Errors of withConnection
+
+| Rejection | When |
+| --- | --- |
+| The error of a statement, as mysql2 made it, with `nodeId` and `sent: true` | `fn` rethrew it. Also the 1047 of the first statement when no node is left |
+| An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of mysql2 for values it refuses |
+| `MDC_PACKETS_OUT_OF_ORDER`, with `expected`, `received`, `nodeId` and `sent: true` | The reply of a statement came with a wrong sequence number, see [Packets out of order](#packets-out-of-order) |
+| What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors` |
+| The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |
+| The reason of the `signal`, as it is | The signal aborted, see below |
+| `Error` with `code: 'MDC_NO_NODE_AVAILABLE'` and `sent: false` | No node is valid |
+| `TypeError` with `sent: false` | `fn` is not a function, `signal` is not a signal, or `timeout` is negative. No node is asked |
+
+A statement error that `fn` catches does not end the call: `fn` decides. `conn.query()` with
+values refuses before mysql2 gets the statement, with `sent: false`, in the cases `query()`
+refuses before any node: a `:name` in quotes or backticks (`MDC_QUOTED_PLACEHOLDER`) and
+values that can end a comment a server skips (`MDC_UNSAFE_COMMENT_VALUE`). Under
+`NO_BACKSLASH_ESCAPES`, which the borrow reads before `fn` and every OK header of `fn` keeps
+up to date, values in the text are refused with `MDC_UNSAFE_SQL_MODE`, see
+[subsystems/cluster.md](subsystems/cluster.md#values-in-the-text-under-no_backslash_escapes).
+`conn.execute()` hands its values to mysql2 as they are. mysql2 throws at once for values
+that are not an array, or that hold `undefined` or a function, and the statement rejects with
+that `TypeError` and `sent: false`.
+
+### What happens to the connection
+
+| `fn` | The connection |
+| --- | --- |
+| sent nothing | goes back as it is |
+| sent a statement, and every statement was answered | goes back after a reset: the server drops the user variables, temporary tables, prepared statements and an open transaction of `fn`. The next statement of the pool on it sends `USE` first |
+| got an error reply, such as 1644 of a `SIGNAL` | the same |
+| got 1047 | destroyed when `fn` settled: a node that is not ready answers no reset |
+| got a lost connection, a timeout, or packets out of order | destroyed at once. Each later statement rejects with `MDC_CONNECTION_CLOSED` |
+| settled while a statement was still out | destroyed, with one `warn` line. The statement rejects with `MDC_CONNECTION_CLOSED` and `sent: true` |
+
+Nothing is sent between the statements of `fn`, so its user variables and a transaction it
+opens stay until it settles. Commit a transaction inside `fn`: the reset at the release rolls
+back one left open.
+
+After `fn` settled, `conn` takes no more statements. A call rejects with
+`MDC_CONNECTION_CLOSED`, `sent: false`, and sends nothing.
+
+### The signal of withConnection
+
+| The signal aborts | What happens |
+| --- | --- |
+| Before the call | It rejects with the reason. No node is asked |
+| While the request waits for a connection, or during the probe, reset, `USE` or `DO 0` | As for `query()`: the request leaves the queue, a connection the borrow holds is destroyed, `fn` never runs |
+| As the borrow hands over the connection, before `fn` | `fn` never runs. The connection goes back to the pool as it is: nobody used it |
+| While `fn` runs | The call rejects with the reason at once. The statement out, and every later one, rejects with the reason. The connection is destroyed: the statement may still run on the server. No other node is tried, and passive health is not told |
+| After the call settled | Nothing |
+
+The call does not wait for `fn` after an abort. `fn` goes on running until it reaches its next
+statement, which rejects. The reason may be any value, a string too: the package never hands
+it to the socket of the connection.
+
+### Metrics and passive health of withConnection
+
+The call is one record of `mysql_dynamic_cluster.query.duration`, with no
+`db.operation.name`: `fn` may send anything. Each node tried is one record of
+`mysql_dynamic_cluster.operation.duration`, with the step it ended in and the time it waited
+for a connection. The step is `statement` once `fn` was called. See
+[subsystems/metrics.md](subsystems/metrics.md). The time of `fn` counts, so a slow `fn` shows
+as a slow call. There is no slow-query warning.
+
+An error of a statement is told to passive health as one of `query()`: a lost connection
+starts a check of a node with a `healthCheck` block, see
+[subsystems/health-and-scoring.md](subsystems/health-and-scoring.md#passive-health). An
+abort, an error of `fn` itself and a drop of the package are not told.
 
 ## `ready`
 

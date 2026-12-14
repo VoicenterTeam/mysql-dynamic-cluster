@@ -39,6 +39,7 @@ There is **no** `lint`, `typecheck`, or `test:load` script, and no linter is ins
 | Pool health checks / scoring, the `healthCheck` block | [docs/subsystems/health-and-scoring.md](docs/subsystems/health-and-scoring.md), which has both check modes |
 | Redis caching | [docs/subsystems/redis-cache.md](docs/subsystems/redis-cache.md) |
 | `getConnection` / `ready` / `firstReady` / `failWaiting` / `getPoolStats` / `nodes` / `checkError` | [docs/node-api.md](docs/node-api.md) |
+| `withConnection` (several statements on one connection, with the node choice and moves of `query()`), `Pool.withConnection` | [docs/node-api.md](docs/node-api.md#withconnectionfn-options), then [docs/subsystems/cluster.md](docs/subsystems/cluster.md#withconnection) |
 | Config / settings | [docs/configuration.md](docs/configuration.md) |
 | Hashing helper DB | [docs/sql-assets.md](docs/sql-assets.md) + [docs/subsystems/cluster-hashing.md](docs/subsystems/cluster-hashing.md) |
 | Tests | [docs/testing.md](docs/testing.md) **first** — four suites are stale on V3.0 |
