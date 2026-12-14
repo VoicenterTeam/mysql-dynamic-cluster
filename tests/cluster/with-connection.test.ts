@@ -73,6 +73,8 @@ const CALL = 'CALL set_out(@n1)';
 const BOUND_CALL = 'CALL set_from(?, @n1)';
 const READ = 'SELECT @n1 AS n1';
 const NBE_ON = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
+// a batch of MULTI_STATEMENTS that sets the mode, then fails
+const NBE_THEN_FAIL = NBE_ON + '; SELECT nope';
 // what execute() of the cluster and of the lent connection refuse values with
 const UNBINDABLE = 'execute: values must be an array, with no undefined and no function in it';
 // what the pool sends to read the sql_mode of a session it does not know
@@ -233,9 +235,10 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
                     [column('Variable_name'), column('Value')]);
             }
             note(id, sql);
+            // also at the start of a batch whose reply a test makes an error
+            if (sql.startsWith(NBE_ON)) session.noBackslashEscapes = true;
             if (behave(sql)) return;
             if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
-            if (sql === NBE_ON) session.noBackslashEscapes = true;
             if (sql === CALL) session.vars.n1 = 'out of ' + id;
             if (sql === READ) {
                 connection.sequenceId = 1;
@@ -618,6 +621,25 @@ describe('the values of conn.query, written as query() writes them', () => {
         expect(n1.app().slice(0, 5))
             .toEqual([NBE_ON, 'prepare ' + BOUND_CALL, 'execute ["a\'b"]', CALL]);
     });
+
+    it('NO_BACKSLASH_ESCAPES set by fn in a batch whose reply is an error: the mode is asked ' +
+        'again, and values in the text are refused', async () => {
+        const { cluster, n1 } = await twoNodes();
+        // mysql2 passes on only the error: the header of the SET before it is never read
+        n1.on(NBE_THEN_FAIL, { replies: SIGNALLED });
+
+        const refused = await cluster.withConnection(async (conn: any) => {
+            // its header: the mode is known, and off
+            await conn.query(CALL);
+            await conn.query(NBE_THEN_FAIL).catch(() => undefined);
+            return conn.query('SELECT ?', ["a'b"]).catch((e: any) => e);
+        });
+
+        expect([refused.code, refused.sent, refused.nodeId])
+            .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([CALL, NBE_THEN_FAIL, DO_0, 'reset']);
+    });
 });
 
 describe('the sql_mode of the server', () => {
@@ -862,6 +884,33 @@ describe('the round trips of a call (#202)', () => {
             expect(told).toHaveBeenCalledWith(error, false);
             expect([n2.logins(), n1.app()]).toEqual([0, [DO_0]]);
         });
+
+    it('mysql2 throws at the send of that DO 0: the query rejects with the throw, sent false, ' +
+        'the statements behind it still go, no other node', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        const thrown = new TypeError('mysql2 refused it');
+        cluster.pools[0]._pool.once('acquire', (acquired: any) => {
+            const query = acquired.query.bind(acquired);
+            jest.spyOn(acquired, 'query').mockImplementation((...args: any[]) => {
+                if (args[0]?.sql === DO_0) throw thrown;
+                return query(...args);
+            });
+        });
+        let held: any;
+
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            const [inserted, called] = await Promise.allSettled([insert(conn), conn.query(CALL)]);
+            held = called;
+            throw (inserted as PromiseRejectedResult).reason;
+        }));
+
+        expect(error).toBe(thrown);
+        expect([error.sent, error.nodeId]).toEqual([false, 1]);
+        expect(held.status).toBe('fulfilled');
+        expect(n2.logins()).toBe(0);
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([CALL, 'reset']);
+    });
 
     it('an abort while that DO 0 is out: the query and the statements behind it reject with ' +
         'the reason', async () => {

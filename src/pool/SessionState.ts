@@ -238,7 +238,10 @@ export class SessionState {
      * transaction open or autocommit off. Every header of a reply of many results counts. A
      * reply of rows only has no header, and cannot open a transaction while autocommit is on.
      * The rule for the database applies too, see observeDatabase(). The last header of the
-     * reply sets noBackslashEscapes, or clears it. A reply without a header leaves it
+     * reply sets noBackslashEscapes, or clears it. A reply of rows alone leaves it. An error
+     * reply makes it unknown: mysql2 passes on only the error of a reply of many results, so
+     * a SET of the sql_mode before the error goes unseen. A withConnection() fn goes on on the
+     * connection with no reset, and asks the mode again before values in the text
      * @param error the error the statement failed with
      * @param result the reply of mysql2
      */
@@ -249,6 +252,7 @@ export class SessionState {
             const last = flags[flags.length - 1];
             this._session(connection).noBackslashEscapes = (last & NO_BACKSLASH_ESCAPES) !== 0;
         }
+        if (error) this._session(connection).noBackslashEscapes = undefined;
         const dirty = !!error || flags.some(status => {
             return (status & IN_TRANSACTION) !== 0 || (status & AUTOCOMMIT) === 0;
         });
