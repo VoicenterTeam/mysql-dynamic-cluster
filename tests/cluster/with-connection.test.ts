@@ -1,0 +1,1108 @@
+import mysql from 'mysql2';
+import { AddressInfo } from 'net';
+import { getEventListeners } from 'events';
+import { createPoolCluster } from '../../index';
+import Metrics from '../../src/metrics/Metrics';
+
+// cluster.withConnection(fn, options) (#199), with the cluster of createPoolCluster and the real
+// mysql2 against mysql2's own server class on the loopback interface. fn gets one connection
+// of one node and sends its statements on it, so a CALL that sets a user variable and a SELECT
+// of it run in one session. The fake node keeps the user variables of each session, as a
+// server does, and writes down every command of a pooled connection: a text statement as it
+// is, 'prepare <sql>', 'execute <values as JSON>', 'reset' and 'close <statement id>'. It
+// keeps the sql_mode of each session and sets bit 512 of every OK header while
+// NO_BACKSLASH_ESCAPES is on, and bit 0x4000 on the reply to a USE, as MySQL does
+const COM_CHANGE_USER = 0x11;
+const COM_STMT_CLOSE = 0x19;
+const COM_RESET_CONNECTION = 0x1f;
+const LONG = 600000;
+const AUTOCOMMIT = 2;
+const NO_BACKSLASH_ESCAPES = 512;
+const SESSION_STATE_CHANGED = 0x4000;
+// a database other than the one of the pools
+const OTHER = 'other';
+
+// loopback only: a hang here is a bug, not a slow network
+jest.setTimeout(20000);
+
+const closers: (() => void)[] = [];
+afterAll(() => closers.forEach(close => close()));
+
+// mysql2 prints the warning of packets out of order on stderr, and the server class of mysql2
+// does not count the packets of a client command and says so too. Only that line is dropped.
+// Each test sets it again: the spies of a test are restored after it
+const consoleError = console.error;
+beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        if (!String(args[0]).includes('got packets out of order')) consoleError(...args);
+    });
+});
+
+const column = (name: string) => ({
+    catalog: 'def', schema: '', table: '', orgTable: '', name, orgName: '',
+    characterSet: 33, columnLength: 384, columnType: 253, flags: 0, decimals: 0
+});
+// What the health check of a pool wants to see from a node. The node that reports fewer
+// connections has the lower load score, and a call tries it first
+const status = (connections: number) => [
+    { Variable_name: 'wsrep_ready', Value: 'ON' },
+    { Variable_name: 'wsrep_local_state_comment', Value: 'Synced' },
+    { Variable_name: 'Threads_running', Value: '1' },
+    { Variable_name: 'Connections', Value: String(connections) },
+    { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
+];
+// The reply to a prepare: the id of the statement, no columns and no parameters. mysql2 sends
+// the values it was given, whatever count of parameters the reply says
+const prepareOk = (statementId: number) => {
+    const buffer = Buffer.alloc(16);
+    buffer.writeUInt32LE(statementId, 5);
+    return {
+        buffer,
+        length: () => buffer.length,
+        writeHeader: (sequenceId: number) => {
+            buffer.writeUIntLE(buffer.length - 4, 0, 3);
+            buffer[3] = sequenceId;
+        }
+    };
+};
+
+// The statements of the app. CALL sets @n1 of the session to 'out of <connection>', a
+// procedure with an OUT parameter. BOUND_CALL, through execute, sets it to the values it got
+// as JSON. READ reads it, NULL when the session has none
+const CALL = 'CALL set_out(@n1)';
+const BOUND_CALL = 'CALL set_from(?, @n1)';
+const READ = 'SELECT @n1 AS n1';
+const NBE_ON = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
+// what the pool sends to read the sql_mode of a session it does not know
+const DO_0 = 'DO 0';
+
+type Reply = { errno: number, sqlState: string, message: string };
+const NOT_READY: Reply = {
+    errno: 1047, sqlState: '08S01', message: 'WSREP has not yet prepared node for application use'
+};
+const SIGNALLED: Reply = { errno: 1644, sqlState: '45000', message: 'failed after the write' };
+const DENIED: Reply = {
+    errno: 1045, sqlState: '28000', message: "Access denied for user 'u'@'127.0.0.1'"
+};
+const NO_DATABASE: Reply = { errno: 1049, sqlState: '42000', message: "Unknown database 'other'" };
+
+// What a node does with one statement of the app, from the moment a test says so
+type Behavior =
+    | { replies: Reply }
+    // answers with OK after this many ms
+    | { after: number }
+    | 'stays silent'
+    // closes the connection when the statement arrived
+    | 'hangs up'
+    // answers with a packet whose sequence number is wrong
+    | 'out of order';
+
+interface INode {
+    port: number,
+    // what the node does with sql from now on. undefined: the default
+    on: (sql: string, behavior?: Behavior) => void,
+    // answers every new login with error 1045
+    refuseLogins: () => void,
+    // closes the listening socket: a new connection is refused, the open ones stay
+    stop: () => void,
+    // what the pooled connections got, in order. The check connection is left out
+    app: () => string[],
+    // resolves when a pooled connection gets `what` after this call
+    gets: (what: string) => Promise<void>,
+    logins: () => number,
+    // the pooled connections that closed
+    closed: () => number,
+    // the status queries of the health check
+    checks: () => number
+}
+
+const listen = async (connections: number): Promise<INode> => {
+    const server: any = (mysql as any).createServer();
+    const sockets: any[] = [];
+    const got: { id: number, what: string }[] = [];
+    const waiters: { what: string, resolve: () => void }[] = [];
+    const checks = new Set<number>();
+    const behaviors = new Map<string, Behavior>();
+    const seen = { logins: 0, closed: 0, checks: 0 };
+    let refuse = false;
+    let listening = true;
+    const stop = () => {
+        if (listening) server.close();
+        listening = false;
+    };
+    closers.push(() => {
+        sockets.forEach(connection => connection.stream.destroy());
+        stop();
+    });
+    const note = (id: number, what: string) => {
+        got.push({ id, what });
+        waiters.filter(waiter => waiter.what === what).forEach(waiter => {
+            waiters.splice(waiters.indexOf(waiter), 1);
+            waiter.resolve();
+        });
+    };
+    server.on('connection', (connection: any) => {
+        const id = sockets.push(connection);
+        // the session of this connection, as a server keeps it
+        let session: { vars: Record<string, string>, noBackslashEscapes: boolean } =
+            { vars: {}, noBackslashEscapes: false };
+        const statements = new Map<number, string>();
+        // the server class writes no SQL state of its own. A real server does
+        let sqlState = 'HY000';
+        const writePacket = connection.writePacket.bind(connection);
+        connection.writePacket = (packet: any) => {
+            if (packet._name === 'Error') packet.buffer.write(sqlState, 8, 'latin1');
+            writePacket(packet);
+        };
+        const ok = (affectedRows = 0, changed = 0) => {
+            const mode = session.noBackslashEscapes ? NO_BACKSLASH_ESCAPES : 0;
+            connection.sequenceId = 1;
+            connection.writeOk({ affectedRows, serverStatus: AUTOCOMMIT | mode | changed });
+        };
+        const writeError = (reply: Reply) => {
+            sqlState = reply.sqlState;
+            connection.sequenceId = 1;
+            connection.writeError({ message: reply.message, code: reply.errno });
+        };
+        connection.on('error', () => undefined);
+        connection.stream.on('close', () => {
+            if (!checks.has(id)) seen.closed++;
+        });
+        connection.serverHandshake({
+            protocolVersion: 10,
+            serverVersion: '8.0.36',
+            connectionId: id,
+            statusFlags: AUTOCOMMIT,
+            characterSet: 8,
+            capabilityFlags: 0x00ffffff,
+            authCallback: (_params: object, done: (err: null, mysqlError?: object) => void) => {
+                if (!refuse) return done(null);
+                sqlState = DENIED.sqlState;
+                done(null, { message: DENIED.message, code: DENIED.errno });
+            }
+        });
+        connection.on('packet', (packet: any, known: boolean, code: number) => {
+            if (known) return;
+            // the check connection changes the user before its status query
+            if (code === COM_CHANGE_USER) {
+                checks.add(id);
+                return ok();
+            }
+            if (code === COM_STMT_CLOSE) {
+                // the command, then the id of the statement. No reply: the client goes on
+                packet.readInt8();
+                return note(id, 'close ' + packet.readInt32());
+            }
+            if (code !== COM_RESET_CONNECTION) return;
+            note(id, 'reset');
+            session = { vars: {}, noBackslashEscapes: false };
+            ok();
+        });
+        // what a test set for sql. True when it took care of the reply
+        const behave = (sql: string): boolean => {
+            const behavior = behaviors.get(sql);
+            if (behavior === undefined) return false;
+            if (behavior === 'stays silent') return true;
+            if (behavior === 'hangs up') {
+                connection.stream.destroy();
+                return true;
+            }
+            if (behavior === 'out of order') {
+                // the client counts 1 for the first packet of a reply
+                connection.sequenceId = 5;
+                connection.writeColumns([column('a')]);
+                return true;
+            }
+            if ('after' in behavior) {
+                setTimeout(() => ok(1), behavior.after);
+                return true;
+            }
+            writeError(behavior.replies);
+            return true;
+        };
+        const answer = (sql: string) => {
+            if (sql.startsWith('SHOW GLOBAL STATUS')) {
+                checks.add(id);
+                seen.checks++;
+                connection.sequenceId = 1;
+                return connection.writeTextResult(status(connections),
+                    [column('Variable_name'), column('Value')]);
+            }
+            note(id, sql);
+            if (behave(sql)) return;
+            if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
+            if (sql === NBE_ON) session.noBackslashEscapes = true;
+            if (sql === CALL) session.vars.n1 = 'out of ' + id;
+            if (sql === READ) {
+                connection.sequenceId = 1;
+                const n1 = session.vars.n1 ?? 'NULL';
+                return connection.writeTextResult([{ n1 }], [column('n1')]);
+            }
+            ok(1);
+        };
+        connection.on('query', answer);
+        // a prepare of the protocol, and a text SET, which mysql2's server class hands to
+        // this event too
+        connection.on('stmt_prepare', (sql: string) => {
+            if (sql.startsWith('SET ')) return answer(sql);
+            note(id, 'prepare ' + sql);
+            if (behave(sql)) return;
+            const statementId = statements.size + 1;
+            statements.set(statementId, sql);
+            connection.sequenceId = 1;
+            connection.writePacket(prepareOk(statementId));
+        });
+        connection.on('stmt_execute', (statementId: number, ...rest: unknown[]) => {
+            // the values, as mysql2's server class reads them from the packet
+            const values = JSON.stringify(rest[2]);
+            note(id, 'execute ' + values);
+            if (statements.get(statementId) === BOUND_CALL) session.vars.n1 = values;
+            ok(1);
+        });
+        connection.on('quit', () => connection.close());
+    });
+    // a login of the pool, not of the check connection, which changes the user first
+    server.on('connection', () => {
+        seen.logins++;
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    return {
+        port: (server._server.address() as AddressInfo).port,
+        on: (sql: string, behavior?: Behavior) => {
+            if (behavior === undefined) behaviors.delete(sql);
+            else behaviors.set(sql, behavior);
+        },
+        refuseLogins: () => { refuse = true; },
+        stop,
+        app: () => got.filter(entry => !checks.has(entry.id)).map(entry => entry.what),
+        gets: (what: string) => new Promise<void>(resolve => waiters.push({ what, resolve })),
+        // every connection, less the check connection
+        logins: () => seen.logins - checks.size,
+        closed: () => seen.closed,
+        checks: () => seen.checks
+    };
+};
+
+const clusters: any[] = [];
+afterEach(() => clusters.splice(0).forEach(cluster => cluster.disconnect()));
+afterEach(() => jest.restoreAllMocks());
+
+// Nodes with ids 1 and 2, and node 1 is tried first: it reports fewer connections. Each pool
+// has one connection, so the next call on a node gets the connection the call before it
+// had. The health check asks on a connection of its own, and no check runs after the one of
+// connect() unless passive health starts one
+const twoNodes = async (settings: object = {}) => {
+    const [n1, n2] = [await listen(1), await listen(9)];
+    const cluster: any = createPoolCluster({
+        clusterName: 'test',
+        hosts: [n1, n2].map((node, index) => ({
+            host: '127.0.0.1', port: node.port, id: index + 1
+        })),
+        defaultPoolSettings: {
+            user: 'u', password: 'p', database: 'd', flags: [], connectionLimit: 1,
+            healthCheck: { interval: LONG, passive: false },
+            idleCheckInterval: LONG, queryTimeout: 2000, resetTimeout: 300,
+            ...settings
+        },
+        useClusterHashing: false,
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+    } as any);
+    clusters.push(cluster);
+    await cluster.connect();
+    // every node has had its first check, so every node takes calls
+    await cluster.ready;
+    return { cluster, n1, n2 };
+};
+
+// what the call ends with: the result, or the error
+const settle = (call: Promise<any>): Promise<{ result?: any, error?: any }> =>
+    call.then(result => ({ result }), error => ({ error }));
+const stats = (cluster: any, nodeId: number) =>
+    cluster.getPoolStats().find((pool: any) => pool.nodeId === nodeId);
+const until = async (done: () => boolean) => {
+    for (let waited = 0; waited < 5000 && !done(); waited += 5) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+};
+// The connection is back in the pool of node `nodeId`, after its reset when it had one
+const backIdle = async (cluster: any, nodeId = 1) => {
+    await until(() => stats(cluster, nodeId).idle === 1);
+    expect(stats(cluster, nodeId)).toMatchObject({ used: 0, idle: 1, pending: 0 });
+};
+const listeners = (signal: AbortSignal) => getEventListeners(signal, 'abort').length;
+// fn of the common case: the CALL, then the SELECT of its OUT parameter
+const callAndRead = async (conn: any) => {
+    await conn.query(CALL);
+    const rows = await conn.query(READ);
+    return rows[0].n1;
+};
+
+describe('one connection for every statement of fn', () => {
+    it('a CALL and a SELECT of its OUT parameter run in one session', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        let nodeId: number | undefined;
+
+        const n1Value = await cluster.withConnection(async (conn: any) => {
+            nodeId = conn.nodeId;
+            return callAndRead(conn);
+        });
+
+        expect([n1Value, nodeId]).toEqual(['out of 2', 1]);
+        // the borrow asked the sql_mode, then nothing came between the statements of fn
+        expect(n1.app().slice(0, 3)).toEqual([DO_0, CALL, READ]);
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('the statements resolve with the result alone, as query() and execute() do', async () => {
+        const { cluster } = await twoNodes();
+
+        const [called, rows, bound] = await cluster.withConnection(async (conn: any) => [
+            await conn.query(CALL), await conn.query(READ), await conn.execute(BOUND_CALL, ['x'])
+        ]);
+
+        expect(called.affectedRows).toBe(1);
+        expect(rows).toEqual([{ n1: 'out of 2' }]);
+        expect(bound.affectedRows).toBe(1);
+    });
+
+    it('the release resets the session: the next caller does not see the user variable, and ' +
+        'sends USE first', async () => {
+        const { cluster, n1 } = await twoNodes();
+        await cluster.withConnection(callAndRead);
+        await backIdle(cluster);
+
+        const rows = await cluster.query(READ, undefined, { redis: false });
+
+        expect(rows).toEqual([{ n1: 'NULL' }]);
+        expect(n1.app()).toEqual([DO_0, CALL, READ, 'reset', 'USE `d`', READ]);
+        expect(n1.logins()).toBe(1);
+    });
+
+    it('a fn that sends nothing gives the connection back as it is, with no reset', async () => {
+        const { cluster, n1 } = await twoNodes();
+
+        expect(await cluster.withConnection(async () => 'nothing sent')).toBe('nothing sent');
+
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([DO_0]);
+    });
+
+    it('the connection fn gets is frozen, with the id of its node', async () => {
+        const { cluster } = await twoNodes();
+
+        const conn = await cluster.withConnection(async (lent: any) => lent);
+
+        expect(Object.isFrozen(conn)).toBe(true);
+        expect(Object.keys(conn).sort()).toEqual(['execute', 'nodeId', 'query']);
+        expect(conn.nodeId).toBe(1);
+    });
+
+    it('the database option: the borrow sends USE before fn, nothing after', async () => {
+        const { cluster, n1 } = await twoNodes();
+
+        await cluster.withConnection(callAndRead, { database: OTHER });
+
+        // the OK header of the USE tells the sql_mode: no DO 0
+        expect(n1.app().slice(0, 3)).toEqual(['USE `other`', CALL, READ]);
+    });
+});
+
+describe('execute binds its values', () => {
+    it('a bound CALL and the SELECT of its OUT parameter', async () => {
+        const { cluster, n1 } = await twoNodes();
+
+        const value = await cluster.withConnection(async (conn: any) => {
+            await conn.execute(BOUND_CALL, ['a', 'b']);
+            return (await conn.query(READ))[0].n1;
+        });
+
+        expect(value).toBe('["a","b"]');
+        expect(n1.app().slice(0, 4))
+            .toEqual([DO_0, 'prepare ' + BOUND_CALL, 'execute ["a","b"]', READ]);
+    });
+
+    it('a value mysql2 refuses at once: sent false, nodeId, nothing sent, no other node',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            let refused: any;
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                await conn.execute(BOUND_CALL, [undefined]).catch((e: any) => {
+                    refused = e;
+                    throw e;
+                });
+            }));
+
+            expect(refused).toBeInstanceOf(TypeError);
+            expect(refused.message).toMatch(/must not contain undefined/);
+            expect([refused.sent, refused.nodeId]).toEqual([false, 1]);
+            expect(error).toBe(refused);
+            expect(error.nodeErrors).toEqual([]);
+            expect(n1.app()).toEqual([DO_0]);
+            expect([n2.app(), n2.logins()]).toEqual([[], 0]);
+            // nothing reached the server: the connection goes back with no reset
+            await backIdle(cluster);
+            expect(n1.app()).toEqual([DO_0]);
+        });
+
+    it('a refused value after a statement that was sent: the same, and the release resets',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                await conn.query(CALL);
+                await conn.execute(BOUND_CALL, [() => 1]);
+            }));
+
+            expect(error).toBeInstanceOf(TypeError);
+            expect([error.sent, error.nodeId]).toEqual([false, 1]);
+            expect(n2.logins()).toBe(0);
+            await backIdle(cluster);
+            expect(n1.app()).toEqual([DO_0, CALL, 'reset']);
+        });
+});
+
+describe('the values of conn.query, written as query() writes them', () => {
+    const D = new Date('2026-01-01T00:00:00Z');
+
+    it('a Date in the timezone of the cluster, array and named values', async () => {
+        const { cluster, n1 } = await twoNodes({ timezone: '-05:30' });
+
+        await cluster.withConnection(async (conn: any) => {
+            await conn.query('INSERT INTO t VALUES (?)', [D]);
+            await conn.query('INSERT INTO t VALUES (:d, :n)', { d: D, n: "it's" });
+        });
+
+        expect(n1.app().slice(0, 3)).toEqual([
+            DO_0,
+            "INSERT INTO t VALUES ('2025-12-31 18:30:00.000')",
+            "INSERT INTO t VALUES ('2025-12-31 18:30:00.000', 'it\\'s')"
+        ]);
+    });
+
+    it.each([
+        ['a :name in quotes', "SELECT ':a'", { a: 1 }, 'MDC_QUOTED_PLACEHOLDER'],
+        ['a value that ends a hint', 'SELECT /*+ BKA(?) */ a FROM t', ['*/ x'],
+            'MDC_UNSAFE_COMMENT_VALUE']
+    ])('%s: refused before mysql2, sent false', async (_name, sql, values, code) => {
+        const { cluster, n1 } = await twoNodes();
+
+        const refused = await cluster.withConnection(async (conn: any) => {
+            return conn.query(sql, values).catch((e: any) => e);
+        });
+
+        expect([refused.code, refused.sent, refused.nodeId]).toEqual([code, false, 1]);
+        expect(n1.app()).toEqual([DO_0]);
+    });
+
+    it('a value that throws while it is written: the statement rejects with it, sent false',
+        async () => {
+            const { cluster } = await twoNodes();
+            const thrown = new Error('no text for this value');
+            const value = { toSqlString: () => { throw thrown; } };
+
+            const refused = await cluster.withConnection(async (conn: any) => {
+                return conn.query('SELECT ?', [value]).catch((e: any) => e);
+            });
+
+            expect(refused).toBe(thrown);
+            expect([refused.sent, refused.nodeId]).toEqual([false, 1]);
+        });
+
+    it('NO_BACKSLASH_ESCAPES set by fn: values in the text are refused, execute and a text ' +
+        'without values still run', async () => {
+        const { cluster, n1 } = await twoNodes();
+
+        const [refused, bound, plain] = await cluster.withConnection(async (conn: any) => {
+            await conn.query(NBE_ON);
+            return [
+                await conn.query('SELECT ?', ["a'b"]).catch((e: any) => e),
+                await conn.execute(BOUND_CALL, ["a'b"]),
+                await conn.query(CALL)
+            ];
+        });
+
+        expect([refused.code, refused.sent, refused.nodeId])
+            .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
+        expect([bound.affectedRows, plain.affectedRows]).toEqual([1, 1]);
+        expect(n1.app().slice(0, 5))
+            .toEqual([DO_0, NBE_ON, 'prepare ' + BOUND_CALL, 'execute ["a\'b"]', CALL]);
+    });
+});
+
+describe('the node loop', () => {
+    it('a borrow that failed before anything was sent: fn runs once, on node 2', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.stop();
+        const fn = jest.fn(callAndRead);
+
+        expect(await cluster.withConnection(fn)).toBe('out of 2');
+
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(fn.mock.calls[0][0].nodeId).toBe(2);
+        expect(n2.app().slice(0, 3)).toEqual([DO_0, CALL, READ]);
+    });
+
+    it('a USE of another database node 1 failed: fn runs on node 2', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on('USE `other`', { replies: NO_DATABASE });
+        const fn = jest.fn(callAndRead);
+
+        expect(await cluster.withConnection(fn, { database: OTHER })).toBe('out of 2');
+
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(n2.app()).toContain(CALL);
+        // the error reply left the connection dirty: reset at its release, fn sent nothing
+        await backIdle(cluster);
+        expect(n1.app()).toEqual(['USE `other`', 'reset']);
+    });
+
+    it('a refused login: no other node, fn never runs, sent false', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.refuseLogins();
+        const fn = jest.fn(callAndRead);
+
+        const { error } = await settle(cluster.withConnection(fn));
+
+        expect([error.errno, error.nodeId, error.sent]).toEqual([1045, 1, false]);
+        expect(error.nodeErrors).toEqual([]);
+        expect(fn).not.toHaveBeenCalled();
+        expect([n2.logins(), n2.app()]).toEqual([0, []]);
+    });
+
+    it('1047 on the first statement: fn runs again from the start on node 2', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const fn = jest.fn(callAndRead);
+        const closed = n1.closed();
+
+        expect(await cluster.withConnection(fn)).toBe('out of 2');
+
+        expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+        expect(n1.app()).toEqual([DO_0, CALL]);
+        expect(n2.app().slice(0, 3)).toEqual([DO_0, CALL, READ]);
+        // a node that is not ready answers no reset: the connection is destroyed instead
+        await until(() => n1.closed() > closed);
+        expect(n1.closed()).toBe(closed + 1);
+    });
+
+    it('after that 1047 the connection takes no more statements, and fn still runs again',
+        async () => {
+            const { cluster, n1 } = await twoNodes();
+            n1.on(CALL, { replies: NOT_READY });
+            const later: any[] = [];
+
+            const value = await cluster.withConnection(async (conn: any) => {
+                const first = await conn.query(CALL).catch((e: any) => e);
+                if (first.errno !== 1047) return 'node 2';
+                later.push(await conn.query(READ).catch((e: any) => e));
+                return 'swallowed';
+            });
+
+            expect(value).toBe('node 2');
+            expect([later[0].code, later[0].sent, later[0].nodeId])
+                .toEqual(['MDC_CONNECTION_CLOSED', false, 1]);
+            expect(n1.app()).toEqual([DO_0, CALL]);
+        });
+
+    it('with retryNotReady false the 1047 goes to fn, and no other node is tried', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const fn = jest.fn(callAndRead);
+
+        const { error } = await settle(cluster.withConnection(fn, { retryNotReady: false }));
+
+        expect([error.errno, error.nodeId, error.sent]).toEqual([1047, 1, true]);
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('1047 on the second statement: no other node, and the connection is destroyed',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(READ, { replies: NOT_READY });
+            const fn = jest.fn(callAndRead);
+            const closed = n1.closed();
+
+            const { error } = await settle(cluster.withConnection(fn));
+
+            expect([error.errno, error.nodeId, error.sent]).toEqual([1047, 1, true]);
+            expect(fn).toHaveBeenCalledTimes(1);
+            expect([n2.logins(), n2.app()]).toEqual([0, []]);
+            await until(() => n1.closed() > closed);
+            expect(n1.app()).toEqual([DO_0, CALL, READ]);
+        });
+
+    it('an error fn throws itself: no other node, rejected with it as it is', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        const own = Object.freeze(new Error('the app gave up'));
+
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            await conn.query(CALL);
+            throw own;
+        }));
+
+        expect(error).toBe(own);
+        expect(n2.logins()).toBe(0);
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([DO_0, CALL, 'reset']);
+    });
+
+    it('an error fn throws before any statement, also synchronously: no other node',
+        async () => {
+            const { cluster, n2 } = await twoNodes();
+            const own = new Error('sync');
+
+            const { error } = await settle(cluster.withConnection(() => { throw own; }));
+
+            expect(error).toBe(own);
+            expect(Object.keys(error)).toEqual([]);
+            expect(n2.logins()).toBe(0);
+            await backIdle(cluster);
+        });
+
+    it('the moves run out: the error of the node tried last, with nodeErrors', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        n2.on(CALL, { replies: NOT_READY });
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect([error.errno, error.nodeId, error.sent]).toEqual([1047, 2, true]);
+        expect(error.nodeErrors).toHaveLength(1);
+        const [{ nodeId, error: first }] = error.nodeErrors;
+        expect([nodeId, first.errno, first.sent]).toEqual([1, 1047, true]);
+        expect(error.errors).toBe(error.nodeErrors);
+    });
+
+    it('a refused connection, then an error of a statement: the second, with the first listed',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.stop();
+            n2.on(READ, { replies: SIGNALLED });
+
+            const { error } = await settle(cluster.withConnection(callAndRead));
+
+            expect([error.errno, error.sqlState, error.nodeId, error.sent])
+                .toEqual([1644, '45000', 2, true]);
+            const [{ nodeId, error: first }] = error.nodeErrors;
+            expect([nodeId, first.code, first.sent]).toEqual([1, 'ECONNREFUSED', false]);
+        });
+
+    it('maxRetry 1: a borrow that failed is not tried on node 2', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.stop();
+
+        const { error } = await settle(cluster.withConnection(callAndRead, { maxRetry: 1 }));
+
+        expect([error.code, error.nodeId, error.sent]).toEqual(['ECONNREFUSED', 1, false]);
+        expect(n2.logins()).toBe(0);
+    });
+
+    it('pins the service to the node fn ran on', async () => {
+        const { cluster, n1 } = await twoNodes();
+        const hashing = {
+            connected: true, getNodeByService: () => 1, updateNodeForService: jest.fn(),
+            stop: jest.fn()
+        };
+        cluster._clusterHashing = hashing;
+        n1.stop();
+
+        expect(await cluster.withConnection(callAndRead, { serviceId: 7 })).toBe('out of 2');
+
+        expect(hashing.updateNodeForService.mock.calls).toEqual([[7, 2]]);
+    });
+
+    it('a pin that fails is a warn line, and the call keeps its result', async () => {
+        const { cluster } = await twoNodes();
+        cluster._clusterHashing = {
+            connected: true, getNodeByService: (): number => -1,
+            updateNodeForService: jest.fn().mockRejectedValue(new Error('hashing down')),
+            stop: jest.fn()
+        };
+        const warned = jest.spyOn(cluster._context.logger, 'warn');
+
+        expect(await cluster.withConnection(callAndRead, { serviceId: 7 })).toBe('out of 2');
+
+        expect(warned).toHaveBeenCalledWith(expect.stringContaining('hashing down'),
+            { nodeId: 1, serviceId: 7 });
+    });
+});
+
+describe('an error of a statement', () => {
+    it('1644 of a SIGNAL: sent true, and the connection goes back after its reset', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(READ, { replies: SIGNALLED });
+        const closed = n1.closed();
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect([error.errno, error.nodeId, error.sent]).toEqual([1644, 1, true]);
+        expect(error.nodeErrors).toEqual([]);
+        expect(n2.logins()).toBe(0);
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([DO_0, CALL, READ, 'reset']);
+        expect(n1.closed()).toBe(closed);
+    });
+
+    it('a lost connection: destroyed, told to passive health, no other node', async () => {
+        const { cluster, n1, n2 } = await twoNodes({ healthCheck: { interval: LONG } });
+        n1.on(READ, 'hangs up');
+        const told = jest.spyOn(cluster.pools[0].status, 'realFailure');
+        const checks = n1.checks();
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect([error.code, error.fatal, error.nodeId, error.sent])
+            .toEqual(['PROTOCOL_CONNECTION_LOST', true, 1, true]);
+        expect(told).toHaveBeenCalledWith(error, false);
+        // passive health starts a check at once for a lost connection
+        await until(() => n1.checks() > checks);
+        expect(n1.checks()).toBe(checks + 1);
+        expect(n2.logins()).toBe(0);
+        // the slot is free: the next call opens a new connection
+        n1.on(READ);
+        expect(await cluster.withConnection(callAndRead)).toBe('out of 3');
+    });
+
+    it('a statement past its timeout: the timeout of that statement alone, then destroyed',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CALL, { after: 200 });
+            n1.on(READ, 'stays silent');
+            const closed = n1.closed();
+            let took = 0;
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                await conn.query(CALL);
+                await conn.query(CALL);
+                const started = Date.now();
+                try {
+                    return await conn.query(READ);
+                } finally {
+                    took = Date.now() - started;
+                }
+            }, { timeout: 300 }));
+
+            expect([error.code, error.nodeId, error.sent])
+                .toEqual(['PROTOCOL_SEQUENCE_TIMEOUT', 1, true]);
+            expect(took).toBeGreaterThanOrEqual(250);
+            expect(took).toBeLessThan(1500);
+            expect(n2.logins()).toBe(0);
+            await until(() => n1.closed() > closed);
+            expect(n1.app()).toEqual([DO_0, CALL, CALL, READ]);
+        });
+
+    it('the timeout of a statement is queryTimeout when the option is left out', async () => {
+        const { cluster, n1 } = await twoNodes({ queryTimeout: 300 });
+        n1.on(READ, 'stays silent');
+        const started = Date.now();
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect(error.code).toBe('PROTOCOL_SEQUENCE_TIMEOUT');
+        expect(Date.now() - started).toBeLessThan(1500);
+    });
+
+    it('a bound statement past its timeout: the package error, destroyed', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(BOUND_CALL, 'stays silent');
+
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            await conn.execute(BOUND_CALL, ['x']);
+        }, { timeout: 300 }));
+
+        expect([error.code, error.message, error.sent])
+            .toEqual(['PROTOCOL_SEQUENCE_TIMEOUT', 'Query inactivity timeout', true]);
+    });
+
+    it('packets out of order: MDC_PACKETS_OUT_OF_ORDER well before the timeout, destroyed',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(READ, 'out of order');
+            const closed = n1.closed();
+            let later: any;
+            const started = Date.now();
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                await conn.query(CALL);
+                try {
+                    return await conn.query(READ);
+                } catch (e) {
+                    later = await conn.query(READ).catch((next: any) => next);
+                    throw e;
+                }
+            }, { timeout: 3000 }));
+
+            expect([error.code, error.expected, error.received, error.nodeId, error.sent])
+                .toEqual(['MDC_PACKETS_OUT_OF_ORDER', 1, 5, 1, true]);
+            expect(Date.now() - started).toBeLessThan(1000);
+            expect([later.code, later.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
+            expect(n2.logins()).toBe(0);
+            await until(() => n1.closed() > closed);
+            expect(n1.closed()).toBe(closed + 1);
+        });
+});
+
+describe('when fn settles', () => {
+    it('a call of the connection after that rejects, and sends nothing', async () => {
+        const { cluster, n1 } = await twoNodes();
+        const conn = await cluster.withConnection(async (lent: any) => {
+            await lent.query(CALL);
+            return lent;
+        });
+
+        const late = await conn.query(READ).catch((e: any) => e);
+        const lateBound = await conn.execute(BOUND_CALL, ['x']).catch((e: any) => e);
+
+        expect([late.code, late.sent, late.nodeId]).toEqual(['MDC_CONNECTION_CLOSED', false, 1]);
+        expect(lateBound.code).toBe('MDC_CONNECTION_CLOSED');
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([DO_0, CALL, 'reset']);
+    });
+
+    it('a statement still out: the connection is destroyed, one warn line, the statement ' +
+        'rejects', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(READ, 'stays silent');
+        const warned = jest.spyOn(cluster._context.logger, 'warn');
+        const closed = n1.closed();
+        let out: Promise<any>;
+
+        const value = await cluster.withConnection(async (conn: any) => {
+            await conn.query(CALL);
+            out = conn.query(READ);
+            return 'did not wait';
+        });
+
+        expect(value).toBe('did not wait');
+        const error = await out.catch((e: any) => e);
+        expect([error.code, error.sent, error.nodeId]).toEqual(['MDC_CONNECTION_CLOSED', true, 1]);
+        expect(warned).toHaveBeenCalledTimes(1);
+        expect(warned.mock.calls[0][0]).toMatch(/settled with 1 statement\(s\) still out/);
+        await until(() => n1.closed() > closed);
+        expect(n1.app()).not.toContain('reset');
+        expect(stats(cluster, 1)).toMatchObject({ used: 0, idle: 0, pending: 0 });
+    });
+
+    it('a statement still out that fn forgot is no unhandled rejection', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(READ, 'stays silent');
+        const unhandled = jest.fn();
+        process.on('unhandledRejection', unhandled);
+        const closed = n1.closed();
+        try {
+            await cluster.withConnection(async (conn: any) => {
+                conn.query(READ);
+            });
+            await until(() => n1.closed() > closed);
+            await new Promise(resolve => setTimeout(resolve, 50));
+            expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+            process.off('unhandledRejection', unhandled);
+        }
+    });
+});
+
+describe('the signal', () => {
+    it('an abort while fn waits for a statement: the reason, a string too, the connection ' +
+        'destroyed with no argument, nothing told to passive health', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(READ, 'stays silent');
+        const controller = new AbortController();
+        const told = jest.spyOn(cluster.pools[0].status, 'realFailure');
+        let connection: any;
+        cluster.pools[0]._pool.once('acquire', (acquired: any) => {
+            connection = acquired;
+        });
+        const sent = n1.gets(READ);
+        let inFn: any;
+        let later: any;
+        let fnDone: () => void;
+        const fnEnded = new Promise<void>(resolve => { fnDone = resolve; });
+        const closed = n1.closed();
+
+        const pending = settle(cluster.withConnection(async (conn: any) => {
+            try {
+                await conn.query(CALL);
+                return await conn.query(READ);
+            } catch (e) {
+                inFn = e;
+                later = await conn.query(CALL).catch((next: any) => next);
+                throw e;
+            } finally {
+                fnDone();
+            }
+        }, { signal: controller.signal }));
+        await sent;
+        const destroy = jest.spyOn(connection.stream, 'destroy');
+
+        expect(() => controller.abort('gave up')).not.toThrow();
+
+        expect((await pending).error).toBe('gave up');
+        await fnEnded;
+        expect([inFn, later]).toEqual(['gave up', 'gave up']);
+        expect(destroy).toHaveBeenCalledTimes(1);
+        expect(destroy.mock.calls[0]).toEqual([]);
+        expect(told).not.toHaveBeenCalled();
+        expect(listeners(controller.signal)).toBe(0);
+        expect(n2.logins()).toBe(0);
+        await until(() => n1.closed() > closed);
+        expect(n1.app()).toEqual([DO_0, CALL, READ]);
+        expect(stats(cluster, 1)).toMatchObject({ used: 0, idle: 0, pending: 0 });
+    });
+
+    it('an abort while the request waits for a connection: fn never runs', async () => {
+        const { cluster, n1 } = await twoNodes();
+        const taken = await cluster.getConnection();
+        expect(taken.nodeId).toBe(1);
+        const controller = new AbortController();
+        const reason = new Error('caller gave up');
+        const fn = jest.fn(callAndRead);
+        const pending = settle(cluster.withConnection(fn, { signal: controller.signal }));
+        await until(() => stats(cluster, 1).pending === 1);
+
+        controller.abort(reason);
+
+        expect((await pending).error).toBe(reason);
+        expect(Object.keys(reason)).toEqual([]);
+        expect(fn).not.toHaveBeenCalled();
+        expect(stats(cluster, 1).pending).toBe(0);
+        expect(listeners(controller.signal)).toBe(0);
+        taken.connection.release();
+        await backIdle(cluster);
+        expect(n1.app()).not.toContain(CALL);
+    });
+
+    it('an abort as the borrow resolves: fn never runs, the unused connection goes back',
+        async () => {
+            const { cluster, n1 } = await twoNodes();
+            const controller = new AbortController();
+            const reason = new Error('caller gave up');
+            const borrow = cluster.pools[0]._borrow;
+            const take = borrow.take.bind(borrow);
+            jest.spyOn(borrow, 'take').mockImplementation((...args: any[]) =>
+                take(...args).then((conn: any) => {
+                    controller.abort(reason);
+                    return conn;
+                }));
+            const fn = jest.fn(callAndRead);
+            const closed = n1.closed();
+
+            const { error } = await settle(cluster.withConnection(fn, { signal: controller.signal }));
+
+            expect(error).toBe(reason);
+            expect(fn).not.toHaveBeenCalled();
+            await backIdle(cluster);
+            expect(n1.closed()).toBe(closed);
+            // nobody used it: no reset
+            expect(n1.app()).toEqual([DO_0]);
+        });
+
+    it('already aborted: the reason, and no node is asked', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        const reason = new Error('caller gave up');
+        const fn = jest.fn(callAndRead);
+        const logins = [n1.logins(), n2.logins()];
+
+        const { error } = await settle(cluster.withConnection(fn, {
+            signal: AbortSignal.abort(reason)
+        }));
+
+        expect(error).toBe(reason);
+        expect(fn).not.toHaveBeenCalled();
+        expect([n1.logins(), n2.logins()]).toEqual(logins);
+    });
+});
+
+describe('refused before any node, with sent false', () => {
+    it.each([
+        ['fn that is no function', 'not a function', {}, 'withConnection: fn must be a function'],
+        ['a signal that is no AbortSignal', callAndRead, { signal: { aborted: false } },
+            'withConnection: options.signal must be an AbortSignal'],
+        ['a negative timeout', callAndRead, { timeout: -1 },
+            'withConnection: options.timeout must not be negative']
+    ])('%s', async (_name, fn, options, message) => {
+        const { cluster, n1 } = await twoNodes();
+        const recorded = jest.spyOn(Metrics, 'recordQuery');
+
+        const { error } = await settle(cluster.withConnection(fn, options));
+
+        expect(error).toBeInstanceOf(TypeError);
+        expect([error.message, error.sent]).toEqual([message, false]);
+        expect(n1.app()).toEqual([]);
+        expect(recorded).toHaveBeenCalledTimes(1);
+        expect(recorded.mock.calls[0][1].error).toBe(error);
+    });
+
+    it('no valid node: MDC_NO_NODE_AVAILABLE', async () => {
+        const { cluster } = await twoNodes();
+        cluster.pools.forEach((pool: any) => { pool.status._isValid = false; });
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect([error.code, error.sent]).toEqual(['MDC_NO_NODE_AVAILABLE', false]);
+    });
+});
+
+describe('metrics', () => {
+    it('one query record per call, one operation record per attempt', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.stop();
+        const query = jest.spyOn(Metrics, 'recordQuery');
+        const operation = jest.spyOn(Metrics, 'recordOperation');
+
+        await cluster.withConnection(callAndRead);
+
+        expect(query).toHaveBeenCalledTimes(1);
+        const [, call] = query.mock.calls[0];
+        expect([call.source, call.error, call.sql]).toEqual(['pool', undefined, undefined]);
+        expect(operation).toHaveBeenCalledTimes(2);
+        const [[, first], [, second]] = operation.mock.calls;
+        expect([first.error.code, first.step, first.sql]).toEqual(['ECONNREFUSED', 'queue', undefined]);
+        expect([second.error, second.step, second.poolName])
+            .toEqual([undefined, 'statement', '127.0.0.1:' + cluster.pools[1].port]);
+        expect(typeof second.waitSeconds).toBe('number');
+    });
+
+    it('a failed call: its error on both, fn run once', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(READ, { replies: SIGNALLED });
+        const query = jest.spyOn(Metrics, 'recordQuery');
+        const operation = jest.spyOn(Metrics, 'recordOperation');
+
+        const { error } = await settle(cluster.withConnection(callAndRead));
+
+        expect(query.mock.calls.map(([, options]) => options.error)).toEqual([error]);
+        expect(operation.mock.calls.map(([, options]) => options.error)).toEqual([error]);
+    });
+
+    it('an abort: the reason on both, a string too', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(READ, 'stays silent');
+        const controller = new AbortController();
+        const sent = n1.gets(READ);
+        const query = jest.spyOn(Metrics, 'recordQuery');
+        const operation = jest.spyOn(Metrics, 'recordOperation');
+
+        const pending = settle(cluster.withConnection(callAndRead, { signal: controller.signal }));
+        await sent;
+        controller.abort('gave up');
+        await pending;
+
+        expect(query.mock.calls.map(([, options]) => options.error)).toEqual(['gave up']);
+        expect(operation.mock.calls.map(([, options]) => options.error)).toEqual(['gave up']);
+    });
+
+    it('a fn that rejects with nothing is a failed call to both', async () => {
+        const { cluster } = await twoNodes();
+        const query = jest.spyOn(Metrics, 'recordQuery');
+        const operation = jest.spyOn(Metrics, 'recordOperation');
+
+        const { error } = await settle(cluster.withConnection(() => Promise.reject(undefined)));
+
+        expect(error).toBeUndefined();
+        expect(query.mock.calls.map(([, options]) => options.error)).toEqual([{}]);
+        expect(operation.mock.calls.map(([, options]) => options.error)).toEqual([{}]);
+    });
+});

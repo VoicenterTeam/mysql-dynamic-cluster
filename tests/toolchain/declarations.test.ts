@@ -252,6 +252,39 @@ export const told = cluster.query('SELECT 1', undefined, {
         expect(compileApp(declarations, timed)).toEqual([]);
     });
 
+    // withConnection (#199): the two types, and the member typed with them
+    const lentApp = app + `
+import type { ILentConnection, IWithConnectionOptions } from './index';
+
+export const lentTypes: [
+    Same<IWithConnectionOptions, {
+        signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
+        database?: string; serviceId?: number; serviceName?: string
+    }>,
+    Same<ILentConnection['nodeId'], number>,
+    Same<Cluster['withConnection'], <T>(
+        fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
+    ) => Promise<T>>
+] = [true, true, true];
+export const lent: Promise<number> = cluster.withConnection(async conn => {
+    await conn.execute('CALL p(?, @n1)', [1]);
+    const rows = await conn.query<any[]>('SELECT @n1 AS n1', []);
+    return conn.nodeId + rows.length;
+}, { signal: AbortSignal.abort(), retryNotReady: false, timeout: 1000, database: 'd' });
+`;
+
+    it('export the types of withConnection and type the member with them', () => {
+        expect(compileApp(declarations, lentApp)).toEqual([]);
+    });
+
+    it('make the nodeId of the lent connection read-only', () => {
+        const write = lentApp +
+            'export const wrote = cluster.withConnection(async conn => { conn.nodeId = 2; });\n';
+        const errors = compileApp(declarations, write);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toMatch(/^2540 .*nodeId/);
+    });
+
     // the control: an app that asks for a type the package does not export does not compile
     it('do not export a type that does not exist', () => {
         const errors = compileApp(
