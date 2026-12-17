@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.3.2-rc.1 (2026-12-17)
 
 ### Fixed
 
