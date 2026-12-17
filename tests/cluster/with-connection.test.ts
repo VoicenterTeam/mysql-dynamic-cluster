@@ -907,17 +907,17 @@ describe('the round trips of a call (#202)', () => {
                 return query(...args);
             });
         });
-        let held: any;
+        let later: any;
 
         const { error } = await settle(cluster.withConnection(async (conn: any) => {
             const [inserted, called] = await Promise.allSettled([insert(conn), conn.query(CALL)]);
-            held = called;
+            later = called;
             throw (inserted as PromiseRejectedResult).reason;
         }));
 
         expect(error).toBe(thrown);
         expect([error.sent, error.nodeId]).toEqual([false, 1]);
-        expect(held.status).toBe('fulfilled');
+        expect(later.status).toBe('fulfilled');
         expect(n2.logins()).toBe(0);
         await backIdle(cluster);
         expect(n1.app()).toEqual([CALL, 'reset']);

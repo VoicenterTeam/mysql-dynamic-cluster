@@ -521,8 +521,9 @@ every other command of the pool. `query()` and
   after every write. With `session_track_schema=OFF` the pool cannot see
   such a `USE`: an app must not send `USE` through `query()` there, and
   should use the `database` option instead. Nor does it see there that a
-  `DROP SCHEMA` of the database a connection is on left it on none: the
-  next statement for that database goes without a `USE` and gets 1046.
+  `DROP SCHEMA` of the database a connection is on left it on none:
+  statements for that database go there without a `USE`, and those that
+  need a default database get 1046, until the pool sends a `USE` on it.
 - **The texts of `execute`.** Since 4.0.0 (#91). mysql2 keeps one
   prepared statement per text and connection, whatever the database, and
   the server runs it in the database it was prepared in. `executed()`
@@ -560,9 +561,10 @@ every other command of the pool. `query()` and
   `query()` reads the bit through `noBackslashEscapes(connection)`, false
   while unknown, to refuse values written into the text. Since 4.3.1-rc.5,
   `sqlModeKnown(connection)` says whether it is known, for the `DO 0` of a
-  `withConnection()` statement (#202). Inside a transaction of `multiStatementQuery()` only the
-  `COMMIT` or `ROLLBACK` sets it, as for the dirty rule, and an error
-  reply makes it unknown until the reset at the release.
+  `withConnection()` statement (#202). Inside a transaction of
+  `multiStatementQuery()` only the `COMMIT` or `ROLLBACK` sets it, as for
+  the dirty rule, and an error reply makes it unknown. A clean `ROLLBACK`
+  after it sets it again, and the reset at the release forgets it.
 - **The time limit of a command.** Since 4.0.0 (#120). `send()` sends the
   statement of `query()` and `execute()`, the `USE` and the `DO 0` before
   it, and `START TRANSACTION`, the statements, `COMMIT` and `ROLLBACK` of

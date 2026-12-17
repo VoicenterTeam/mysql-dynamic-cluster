@@ -90,10 +90,13 @@ recreate the helper schema on next boot.
      first row's `version` against `_databaseVersion`. Match returns
      `true`; anything else (mismatch, missing metadata, query throw)
      returns `false`.
-2. **Drop + recreate on mismatch.** If the version check returned
-   `false`, the helper schema is dropped (`DROP SCHEMA IF EXISTS ...`)
-   and rebuilt via `_createDB()`. If the version check returned `true`,
-   both steps are skipped and the existing schema is reused as-is.
+2. **Drop + recreate on mismatch, upgrade in place on a match.** If the
+   version check returned `false`, the helper schema is dropped
+   (`DROP SCHEMA IF EXISTS ...`) and rebuilt via `_createDB()`. If it
+   returned `true`, both are skipped and `_upgradeInPlace()` runs
+   instead: it widens a column or recreates a routine where the schema
+   needs it, and drops no data. A step of it that fails is logged and the
+   run goes on (see `_databaseVersion` above, since 3.2.2).
 3. **Insert nodes.** `_insertNodes()` registers every pool currently
    in `GaleraCluster.pools` into the helper database's `node` table
    ([src/cluster/ClusterHashing.ts](../../src/cluster/ClusterHashing.ts)).
@@ -271,19 +274,20 @@ row, the foreign key of `node_services`) or 1305 (no such procedure). On
 those two codes, when the error came from another node and the pool of the
 last setup run is valid, the write goes once more to that pool, as
 `pool.query` with the values bound by the server. That pool has the rows
-and the procedures, unless writing them failed in the setup, such as a
-node row after the node of the setup went down. Then it answers with one
-of the two codes as well, and gets no more second writes for that node
-until the next setup run: the first write alone is sent and logged, as
-before #185. The procedure is an upsert, so a second write is safe. A pass
-pins the service as above and logs a `debug` line; a failure of that
-second write is logged at `error` with the name of the pool and the code,
-as a failed statement of the setup is. The cluster's own `Query failed in
-pool` line for the first write stays either way. Before, the write was
-only logged, and the next query of that service wrote again. Not covered:
-1049, unknown database, from the `USE` of the pool on a node that has not
-yet applied `CREATE SCHEMA`; the same lag, rarer, and the next query of
-that service writes again.
+and the procedures, unless the setup did not write them, such as a node
+row after the node of the setup went down, or the row of a host that got a
+new id with the same ip and port, where `SP_NodeInsert` updates the row of
+the old id. Then it answers with one of the two codes as well, and gets no
+more second writes for that node until the next setup run: the first write
+alone is sent and logged, as before #185. The procedure is an upsert, so a
+second write is safe. A pass pins the service as above and logs a `debug`
+line; a failure of that second write is logged at `error` with the name of
+the pool and the code, as a failed statement of the setup is. The
+cluster's own `Query failed in pool` line for the first write stays either
+way. Before, the write was only logged, and the next query of that service
+wrote again. Not covered: 1049, unknown database, from the `USE` of the
+pool on a node that has not yet applied `CREATE SCHEMA`; the same lag,
+rarer, and the next query of that service writes again.
 
 The fallback service id (`0` / `${clusterName}_mdc`) inserted by
 `GaleraCluster.query` when the caller supplies neither `serviceId`

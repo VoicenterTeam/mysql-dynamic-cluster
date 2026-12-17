@@ -449,4 +449,27 @@ describe('updateNodeForService on a node that has not caught up', () => {
             expect([hashing.getNodeByService(5), second()]).toEqual([3, 3]);
             hashing.stop();
         });
+
+    it('a late answer to the second write of a stopped run holds nothing back in the next run',
+        async () => {
+            const { pools, hashing } = await connected(failure(1452, 3));
+            const answer = pools[1].query.getMockImplementation();
+            const written = jest.fn().mockResolvedValue([]);
+            let failLate: (error: Error) => void;
+            written.mockReturnValueOnce(new Promise((_resolve, reject) => { failLate = reject; }));
+            pools[1].query.mockImplementation((sql: string) =>
+                sql.includes('SP_NodeServiceUpdate') ? written() : answer(sql));
+            const late = hashing.updateNodeForService(5, 3);
+            for (let i = 0; i < 100 && !written.mock.calls.length; i++) await Promise.resolve();
+
+            hashing.stop();
+            await hashing.connect(pools[1]);
+            failLate(failure(1452, 2));
+            await late;
+            await hashing.updateNodeForService(5, 3);
+
+            expect(written).toHaveBeenCalledTimes(2);
+            expect(hashing.getNodeByService(5)).toBe(3);
+            hashing.stop();
+        });
 });

@@ -603,9 +603,15 @@ A `USE` in `fn` goes unseen when its reply has no such bit, or when the pool nev
 on a server with `session_track_schema=OFF`, after `fn` set `session_track_schema` off itself,
 on a connection whose `flags` drop `SESSION_TRACK`, or in a batch of `MULTI_STATEMENTS` that
 failed after its `USE`. The next statement of the pool on that connection then runs on the
-database of that `USE`, as after a `USE` sent through `query()`. On 4.3.1-rc.4 the borrow sent
-`USE` before every call, so none of these reached the next caller. Name the database in the
-statement there, such as `CALL other.p(?)`, instead of a `USE` in `fn`.
+database of that `USE`, as after a `USE` sent through `query()`, when its caller asks for the
+database the pool has on record. One for another database sends `USE` first. On 4.3.1-rc.4 the
+borrow sent `USE` before every call, so none of these reached the next caller. Name the
+database in the statement there, such as `CALL other.p(?)`, instead of a `USE` in `fn`.
+
+A `USE` in `fn` does not move a text that `conn.execute()` sent before it in the same `fn`:
+MySQL runs a prepared statement in the database it was prepared in, and mysql2 keeps one per
+text. So `execute(sql)`, then a `USE`, then `execute(sql)` again runs both in the first
+database. `conn.query()` runs in the new one.
 
 ### The signal of withConnection
 
