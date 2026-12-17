@@ -69,6 +69,10 @@ export class Pool {
     private readonly _user: string;
     private readonly _password: string;
     private readonly _database: string;
+    // the one a query that names none asks for, '' for none
+    public get database(): string {
+        return this._database;
+    }
     private readonly _queryTimeout: number;
     private readonly _slowQueryTime: number;
     private readonly _redisFactor: number;
@@ -579,8 +583,10 @@ export class Pool {
                             data: result,
                             expired: redisExpired
                         }
-                        Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData),
-                            queryOptions.redisExpire);
+                        // the database the query asked for, as SessionState.prepare() took it
+                        const key = cacheKey(
+                            sql, this._timezone, queryOptions.database || this._database);
+                        Redis.set(key, JSON.stringify(redisData), queryOptions.redisExpire);
                     }
 
                     resolve(result);

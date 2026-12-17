@@ -2,7 +2,8 @@
 
 The `Redis` singleton is an **optional** query-result cache that sits in
 front of the pool retry loop. When enabled, `GaleraCluster.query` first
-asks Redis for a cached result keyed by the post-format SQL string; on a
+asks Redis for a cached result keyed by the post-format SQL string and
+the database it runs in; on a
 hit (and if the in-payload freshness check passes) it returns the cached
 rows without ever touching MySQL. On a miss the query falls through to
 the normal pool loop and `Pool.query` writes the successful result back
@@ -79,8 +80,8 @@ uses. Two Redis-enabled clusters still share it, and either one's
 Every `get` and `set` derives the storage key as:
 
 ```text
-key = keyPrefix + hash(sql)
-hash(sql) = createHash(algorithm).update(sql).digest(encoding)
+key = keyPrefix + hash(cacheKey(sql, timezone, database))
+hash(text) = createHash(algorithm).update(text).digest(encoding)
 ```
 
 - `algorithm` — `md5` (default) or `sha256`
@@ -91,7 +92,7 @@ hash(sql) = createHash(algorithm).update(sql).digest(encoding)
   `mdc:`
   ([src/configs/schema.ts](../../src/configs/schema.ts)).
 
-The `sql` passed to `hash()` is the **post-format** string built by
+The `sql` in it is the **post-format** string built by
 `GaleraCluster._formatSQL(sql, values)` in
 [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts),
 i.e. value interpolation has already happened. Different parameter
@@ -100,17 +101,41 @@ entries — `SELECT * FROM t WHERE id = 1` and
 `SELECT * FROM t WHERE id = 2` do not share storage.
 
 A cluster with a [`timezone`](../configuration.md#timezone) puts it in
-front of that text before the hash, through `cacheKey(text, timezone)` in
+front of that text before the hash, through `cacheKey()` in
 [src/utils/CacheKey.ts](../../src/utils/CacheKey.ts): a NUL, `timezone `,
 the timezone and a NUL. The cached rows hold each `DATETIME`, `DATE` and
 `TIMESTAMP` as the Date that timezone read, so a cluster in another
 timezone with the same `keyPrefix`, or the same app before it set one,
-must not get them. A cluster without one hashes the text alone, so its
-keys are the ones of before. The timezone goes in as written, not as an
+must not get them. The key of a cluster without one has no such part. The
+timezone goes in as written, not as an
 offset: two processes with `'local'` in different `TZ` still share their
 entries, as two without the setting do, and `'Z'` and `'+00:00'` have keys
 of their own. Since 4.3.1-rc.3 (#196). The pool's `set`,
-the fresh `get` and the stale `get` of `query()` all use it.
+the fresh `get` and the stale `get` of `query()` all use `cacheKey()`.
+
+**The database of the query** goes in front of the text as well (#206): a
+NUL, `database `, its name and a NUL, after the timezone when there is
+one. It is the `database` option of the query, else the one in the
+settings of the node. Before, the same text on two databases shared one
+entry, so a query on one could get the rows of the other, fresh or stale.
+A query with no `database` on a node with none keeps its old key. Every
+other query misses its old entry once after the upgrade, and the old
+entries expire by their TTL.
+
+- **Hosts with different databases.** A query with no `database` is looked
+  up under the one of the node that would be asked first, and written
+  under the one of the node that answered. With no valid node there is no
+  telling which one it would run on, so it gets no stale rows. One with a
+  `database` option does.
+- **A pool with no database and a query with none.** It runs on the
+  database its connection was left on, see
+  [pool.md](pool.md#the-session-of-a-connection), and the cache cannot
+  tell which one that was. So the rows of `a` can be cached under the text
+  alone, and each later query with none gets them, also on a connection
+  that is on `b`, until they expire. Pass `database` or write
+  `schema.table` there.
+- **A name written in two ways**, such as `app` and `APP` on a server that
+  does not tell them apart, has two entries.
 
 ## Write path
 
@@ -127,8 +152,9 @@ if (queryOptions.redis) {
         data: result,
         expired: redisExpired,
     };
-    Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData),
-        queryOptions.redisExpire);
+    const key = cacheKey(
+        sql, this._timezone, queryOptions.database || this._database);
+    Redis.set(key, JSON.stringify(redisData), queryOptions.redisExpire);
 }
 ```
 
@@ -167,7 +193,8 @@ Before entering the pool retry loop, `GaleraCluster.query` performs:
 1. Skip the cache entirely when `queryOptions.redisRefreshCache` is
    set, even if `queryOptions.redis` is true
    ([src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts), `query`).
-2. Otherwise time a `Redis.get(cacheKey(sql, this._timezone))` call. Its duration is recorded as
+2. Otherwise time a `Redis.get(this._cacheKey(sql, queryOptions, database))` call, with the
+   `database` of the node that is asked first. Its duration is recorded as
    `mysql_dynamic_cluster.cache.lookup.duration` with the result `hit`,
    `expired` or `miss`
    ([src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts)).

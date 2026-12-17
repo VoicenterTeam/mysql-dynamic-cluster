@@ -361,4 +361,12 @@ describe('the Redis cache of a cluster with a timezone', () => {
             .toBe(4);
         expect(cacheKey('SELECT d', 'Z')).not.toBe('SELECT d');
     });
+
+    it('keys a timezone with a database apart from each of them alone (#206)', () => {
+        const keys = [[], ['Z'], [undefined, 'a'], ['Z', 'a'], ['Z', 'b']]
+            .map(([zone, database]) => cacheKey('SELECT d', zone, database));
+
+        expect(new Set(keys).size).toBe(5);
+        expect(cacheKey('SELECT d', undefined, '')).toBe('SELECT d');
+    });
 });

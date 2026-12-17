@@ -58,6 +58,10 @@ export class GaleraCluster {
     private readonly _useRedis: boolean;
     // the timezone of the Dates query() writes into its text, the one every connection has
     private readonly _timezone?: string;
+    // The database of every host, for the stale rows of a query that names none when no node
+    // is valid (#206). When the hosts differ there is no telling which one it would run on.
+    // Then this is a NUL, which no database has for a name, so nothing is found
+    private readonly _database: string;
 
     private readonly _clusterName: string;
     private readonly _nullServiceName: string = "mdc"
@@ -122,6 +126,8 @@ export class GaleraCluster {
         this._errorRetryCount = config.current.errorRetryCount
         this._useRedis = config.current.redis.enabled
         this._timezone = config.current.defaultPoolSettings.timezone
+        const [database, ...others] = new Set(config.current.hosts.map(host => host.database));
+        this._database = others.length > 0 ? '\u0000' : database;
         const poolIds: number[] = this._sortPoolIds(config.current.hosts);
         // the hosts whose id the cluster gave, and those of them that wrote 0
         const given: boolean[] = [];
@@ -643,7 +649,8 @@ export class GaleraCluster {
             stopIfAborted();
             // no pool passed the validator: serve cached data, even expired, as when every pool fails
             if (queryOptions.redis && !queryOptions.redisRefreshCache) {
-                const redisResult = await Redis.get(cacheKey(formatted, this._timezone));
+                const redisResult = await Redis.get(
+                    this._cacheKey(formatted, queryOptions, this._database));
                 // or while Redis was read
                 stopIfAborted();
                 if (redisResult) {
@@ -686,7 +693,9 @@ export class GaleraCluster {
             const clusterName = this._context?.clusterName;
             redisLatency.start();
 
-            const redisResult = await Redis.get(cacheKey(sql, this._timezone));
+            // of the node that is asked first when Redis has nothing
+            const { database } = activePools[0];
+            const redisResult = await Redis.get(this._cacheKey(sql, queryOptions, database));
 
             redisLatency.end();
 
@@ -921,6 +930,17 @@ export class GaleraCluster {
         // one node at least: a query that tries none has no error of a node to reject with
         retryCount = Math.max(1, Math.min(retryCount, activePoolsLength));
         return retryCount;
+    }
+
+    /**
+     * The key of the result of a query() in Redis: the one Pool.query() writes it under
+     * @param text the text of the query, its values written in
+     * @param queryOptions the options of the query, for its database
+     * @param database the one it runs on when it names none
+     * @private
+     */
+    private _cacheKey(text: string, queryOptions: IQueryOptions, database: string): string {
+        return cacheKey(text, this._timezone, queryOptions.database || database);
     }
 
     /**

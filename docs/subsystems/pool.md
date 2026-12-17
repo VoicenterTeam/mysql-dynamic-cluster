@@ -356,10 +356,11 @@ successful result is serialised into an `IRedisData`:
   — a payload-level soft TTL the consumer can check independently of
   the Redis key TTL.
 
-`Redis.set(cacheKey(sql, this._timezone), JSON.stringify(redisData), queryOptions.redisExpire)`
+`Redis.set(key, JSON.stringify(redisData), queryOptions.redisExpire)`
 writes the entry with the key-level TTL set to `redisExpire`
-seconds. The cache key is the raw SQL string, with the timezone of the
-cluster in front when it has one, see
+seconds. The key is the raw SQL string with the database the query asked for,
+its option or the one of the pool, in front (#206), and before that the timezone of the cluster when it has
+one, see
 [redis-cache.md](redis-cache.md#key-derivation). A bound statement never gets
 here: the cluster turns `redis` off for `execute`.
 

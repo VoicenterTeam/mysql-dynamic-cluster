@@ -410,9 +410,9 @@ The `if` block after the SQL is formatted.
 Runs before any pool query when `queryOptions.redis && !queryOptions.redisRefreshCache`:
 
 1. Start a `QueryTimer` for the lookup.
-2. `Redis.get(cacheKey(sql, this._timezone))` — the formatted SQL is the cache key, with the
-   timezone of the cluster in front when it has one (#196), see
-   [redis-cache.md](redis-cache.md#key-derivation).
+2. `Redis.get(this._cacheKey(sql, queryOptions, database))` — the formatted SQL is the cache
+   key, with the `database` option or else the one of the node asked first (#206) and the timezone of the cluster when it has one (#196) in
+   front, see [redis-cache.md](redis-cache.md#key-derivation).
 3. End the timer. Its value is recorded as
    `mysql_dynamic_cluster.cache.lookup.duration` with the result `hit`,
    `expired` or `miss`.
