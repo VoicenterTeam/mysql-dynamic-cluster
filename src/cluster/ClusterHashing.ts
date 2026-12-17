@@ -3,9 +3,11 @@
  */
 
 import { GaleraCluster } from "./GaleraCluster";
+import { Pool } from "../pool/Pool";
 import Logger from "../utils/Logger";
 import { ILogger } from "../types/LoggerInterfaces";
 import { Timer } from "../utils/Timer";
+import { failureText } from "../utils/FailureText";
 import { IServiceNodeMap } from "../types/PoolInterfaces";
 import { readFileSync, readdirSync }  from 'fs'
 import { join, parse } from "path";
@@ -24,6 +26,17 @@ export class ClusterHashing {
     // the schema steps that run, also those of a run that stop() ended: the next run waits for
     // them, so the statements of two runs never interleave
     private _steps?: Promise<void>;
+    // The pool every statement of a setup run goes to, chosen when the run first needs one.
+    // Galera applies DDL on the node that ran it before the statement returns, and on the other
+    // nodes a little later, so a statement right after it on another node could find no schema,
+    // table or routine yet (#179). The checks of the timer go through the cluster
+    private _setupPool?: Pool;
+    // the pool whose connect started the run: after a reconnect the others can still look valid
+    // from before the disconnect(), with their mysql2 pool ended
+    private _passedPool?: Pool;
+    // The last statement of _setupQuery() failed. Read only after the first one of a run, which
+    // sets it
+    private _setupFailed = false;
 
     // Next time for hashing check
     private readonly _nextCheckTime: number;
@@ -57,10 +70,11 @@ export class ClusterHashing {
     /**
      * Activate hashing and create helper db if needed. A second call while one runs gets the
      * promise of the first. After a stop() the next call starts a run of its own
+     * @param passed the pool whose connect just passed. The run sets up on it while it is valid
      */
-    public connect(): Promise<void> {
+    public connect(passed?: Pool): Promise<void> {
         if (!this._connecting) {
-            const connecting = this._connect(this._checkRun);
+            const connecting = this._connect(this._checkRun, passed);
             this._connecting = connecting;
             const ended = () => {
                 if (this._connecting === connecting) this._connecting = undefined;
@@ -73,9 +87,10 @@ export class ClusterHashing {
     /**
      * The run of connect()
      * @param run the value of _checkRun when connect() was called: a stop() ends the run
+     * @param passed the pool whose connect passed, see connect()
      * @private
      */
-    private async _connect(run: number) {
+    private async _connect(run: number, passed?: Pool) {
         const previous = this._steps;
         let stepsEnded: () => void;
         const steps = new Promise<void>(resolve => { stepsEnded = resolve; });
@@ -87,15 +102,10 @@ export class ClusterHashing {
             if (run !== this._checkRun) return;
             // a stop() before this turned the check timer off for good otherwise
             this._timer.activate();
+            this._setupPool = undefined;
+            this._passedPool = passed;
             if (!await this._isDatabaseVersionEquals()) {
-                await this._cluster.query(
-                    `DROP SCHEMA IF EXISTS ${this._database};`,
-                    null,
-                    {
-                        maxRetry: 1,
-                        redis: false
-                    }
-                );
+                await this._setupQuery(`DROP SCHEMA IF EXISTS ${this._database};`);
                 await this._createDB();
             } else {
                 await this._upgradeInPlace();
@@ -109,7 +119,63 @@ export class ClusterHashing {
         }
         // stopped while the steps ran: this run is over, the check belongs to the next one
         if (run !== this._checkRun) return;
-        await this._checkHashing();
+        // The first check reads the function the steps made, so it asks the same node. When that
+        // node went down after the schema was there, another one can answer
+        await this._checkHashing(this._setupPool && !this._setupPoolGone());
+    }
+
+    /**
+     * Whether the node of the run is down: the pool is not valid and its last statement failed.
+     * Not valid alone is not enough: one check over a limit of the validator turns a node that
+     * answers everything invalid, and the run would end with the schema half built
+     * @private
+     */
+    private _setupPoolGone(): boolean {
+        return this._setupFailed && !this._setupPool.status.isValid;
+    }
+
+    /**
+     * The pool of this setup run, chosen the first time a statement of the run needs one: the
+     * pool whose connect started the run, or the first valid pool in the order of the settings
+     * when that one is not valid any more. The run never moves to another pool. Once its node is
+     * down every statement left fails at once: a node that went silent would hold each of them
+     * for the connect timeout
+     * @private
+     */
+    private _onePool(): Pool {
+        if (this._setupPool) {
+            if (!this._setupPoolGone()) return this._setupPool;
+            throw new Error(`Pool ${this._setupPool.name} went down during the hashing setup`);
+        }
+        const pool = [this._passedPool, ...this._cluster.pools]
+            .find(candidate => candidate?.status.isValid);
+        if (!pool) throw new Error("No valid node to create the hashing database on");
+        this._setupPool = pool;
+        this._logger.info(`Cluster hashing sets up ${this._database} on pool ${pool.name}`);
+        return pool;
+    }
+
+    /**
+     * One statement of the setup, on the pool of the run (#179), with no other node to try.
+     * Values are bound by the server. A failure is logged as cluster.query() logs it, with the
+     * name of the pool and the code
+     * @param sql the statement
+     * @param database the database to run it in, or the one of the pool
+     * @param values the values of its placeholders
+     * @private
+     */
+    private async _setupQuery(sql: string, database?: string, values?: unknown[]): Promise<any> {
+        const options = { ...(database && { database }), ...(values && { execute: true }) };
+        const pool = this._onePool();
+        try {
+            const result = await pool.query(sql, options, {}, values ? { values } : {});
+            this._setupFailed = false;
+            return result;
+        } catch (e) {
+            this._setupFailed = true;
+            this._logger.error(`Query failed in pool ${pool.name}: ${failureText(e)}`);
+            throw e;
+        }
     }
 
     /**
@@ -165,7 +231,8 @@ export class ClusterHashing {
             }
 
             this._logger.debug(`Creating database ${this._database} and procedures for hashing...`);
-            await this._cluster.query(`CREATE SCHEMA IF NOT EXISTS \`${this._database}\` COLLATE utf8_general_ci;`, null, { maxRetry: 1, redis: false });
+            await this._setupQuery(
+                `CREATE SCHEMA IF NOT EXISTS \`${this._database}\` COLLATE utf8_general_ci;`);
 
             const sqls: string[] = [];
             sqls.push( ...this._readFilesInDir(join(__dirname, sqlLocations.tables)).fileContents );
@@ -180,21 +247,13 @@ export class ClusterHashing {
                 sqlsDrop.push(`DROP ${name.startsWith('FN_') ? 'FUNCTION' : 'PROCEDURE'} IF EXISTS ${name};`);
             });
 
-            // hashing starts after the first pool that connected, which need not be pools[0]
-            const pool = this._cluster.pools.find(candidate => candidate.status.isValid);
-            if (!pool) throw new Error("No valid node to create the hashing database on");
+            const pool = this._onePool();
             await pool.multiStatementQuery(sqlsDrop, { database: this._database });
             await pool.multiStatementQuery(sqls, { database: this._database });
             await pool.multiStatementQuery(sqlsMetadata, { database: this._database });
 
-            await this._cluster.query(
-                `INSERT INTO metadata (version) VALUES (${this._databaseVersion});`,
-                null,
-                {
-                    maxRetry: 1,
-                    database: this._database,
-                    redis: false
-                }
+            await this._setupQuery(
+                `INSERT INTO metadata (version) VALUES (${this._databaseVersion});`, this._database
             );
         } catch (e) {
             throw e;
@@ -209,13 +268,12 @@ export class ClusterHashing {
      * @private
      */
     private async _upgradeInPlace() {
-        const options = { maxRetry: 1, database: this._database, redis: false };
         const step = async (name: string, needed: () => Promise<boolean>, sqls: () => string[]) => {
             try {
                 if (!await needed()) return;
                 this._logger.info(`Upgrading hashing schema ${this._database}: ${name}`);
                 for (const sql of sqls()) {
-                    await this._cluster.query(sql, null, options);
+                    await this._setupQuery(sql, this._database);
                 }
             } catch (e) {
                 this._logger.error(`Upgrading hashing schema ${this._database} (${name}) ` +
@@ -230,24 +288,24 @@ export class ClusterHashing {
 
         // ports above 32767 (signed smallint) were rejected
         await step('node.port smallint unsigned', async () => {
-            const res: any[] = await this._cluster.execute(
+            const res: any[] = await this._setupQuery(
                 `SELECT COLUMN_TYPE AS type FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'node' AND COLUMN_NAME = 'port';`,
-                [this._database], options);
+                this._database, [this._database]);
             return res.length > 0 && !/unsigned/i.test(res[0].type);
         }, () => ['ALTER TABLE node MODIFY port smallint unsigned default 3306 null;']);
 
         // MySQL 8 with binary logging refuses the function without READS SQL DATA (error 1418)
         await step('FN_GetServiceNodeMapping READS SQL DATA', async () => {
-            const res: any[] = await this._cluster.execute(
+            const res: any[] = await this._setupQuery(
                 `SELECT SQL_DATA_ACCESS AS access FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = 'FN_GetServiceNodeMapping';`,
-                [this._database], options);
+                this._database, [this._database]);
             return res[0]?.access !== 'READS SQL DATA';
         }, () => routine('FN_GetServiceNodeMapping', 'FUNCTION'));
 
         await step('SP_NodeInsert _Port smallint unsigned', async () => {
-            const res: any[] = await this._cluster.execute(
+            const res: any[] = await this._setupQuery(
                 `SELECT DTD_IDENTIFIER AS type FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA = ? AND SPECIFIC_NAME = 'SP_NodeInsert' AND PARAMETER_NAME = '_Port';`,
-                [this._database], options);
+                this._database, [this._database]);
             return !/unsigned/i.test(res[0]?.type ?? '');
         }, () => routine('SP_NodeInsert', 'PROCEDURE'));
     }
@@ -258,26 +316,13 @@ export class ClusterHashing {
      */
     private async _isDatabaseVersionEquals(): Promise<boolean> {
         try {
-            const resDb: any[] = await this._cluster.query(
-                `show databases where \`Database\` = '${this._database}';`,
-                null,
-                {
-                    maxRetry: 1,
-                    redis: false
-                }
+            const resDb: any[] = await this._setupQuery(
+                `show databases where \`Database\` = '${this._database}';`
             );
 
             if (resDb.length < 1) return false;
 
-            const res = await this._cluster.query(
-                `SELECT version FROM metadata;`,
-                null,
-                {
-                    maxRetry: 1,
-                    database: this._database,
-                    redis: false
-                }
-            );
+            const res = await this._setupQuery(`SELECT version FROM metadata;`, this._database);
             const serverVersion: number = res[0]?.version;
             return serverVersion === this._databaseVersion;
         } catch (e) {
@@ -311,11 +356,8 @@ export class ClusterHashing {
         for (const pool of this._cluster.pools) {
             try {
                 const values = [pool.id, pool.name, pool.host, pool.port];
-                await this._cluster.execute('CALL SP_NodeInsert( ? , ? , ? , ? );', values, {
-                    maxRetry: 1,
-                    database: this._database,
-                    redis: false
-                });
+                await this._setupQuery(
+                    'CALL SP_NodeInsert( ? , ? , ? , ? );', this._database, values);
             } catch (e) {
                 this._logger.error(e.message);
             }
@@ -324,19 +366,23 @@ export class ClusterHashing {
 
     /**
      * Update hashing data from db
+     * @param onSetupPool ask the pool of the setup run, for its first check. The checks of the
+     * timer go through the cluster
      */
-    private async _checkHashing() {
+    private async _checkHashing(onSetupPool = false) {
         const run = this._checkRun;
         try {
             if (!this._timer.active) return;
 
             this._logger.debug("checking async status in cluster");
-            const result = await this._cluster.query(`SELECT FN_GetServiceNodeMapping() AS Result;`, null,
-            {
-                maxRetry: 1,
-                database: this._database,
-                redis: false
-            });
+            const sql = `SELECT FN_GetServiceNodeMapping() AS Result;`;
+            const result = onSetupPool
+                ? await this._setupQuery(sql, this._database)
+                : await this._cluster.query(sql, null, {
+                    maxRetry: 1,
+                    database: this._database,
+                    redis: false
+                });
             // stopped while the query ran: the answer must not mark hashing as connected,
             // also when connect() ran again in the meantime
             if (run !== this._checkRun) return;

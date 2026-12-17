@@ -317,6 +317,24 @@ describe('a pass of a connect() that disconnect() came after', () => {
     });
 });
 
+// The hashing is set up on the node that passed first: another one may still connect (#179)
+it('hands the pool that passed first to the hashing', async () => {
+    const pools = [node(1), node(2)];
+    const cluster = Object.assign(makeCluster(pools), {
+        _useClusterHashing: true,
+        _clusterHashing: { connect: jest.fn().mockResolvedValue(undefined), stop: jest.fn() }
+    });
+    const connecting = cluster.connect();
+    pools[1].connects[0].pass();
+    await connecting;
+    pools[0].connects[0].pass();
+    await settle();
+
+    const handed = cluster._clusterHashing.connect.mock.calls;
+    expect(handed).toHaveLength(1);
+    expect(handed[0][0]).toBe(pools[1]);
+});
+
 // disconnect() while the hashing of the pass that connected the cluster runs (#61)
 describe('a disconnect() during the hashing of the connect of the cluster', () => {
     const emitted: string[] = [];

@@ -28,10 +28,17 @@ const makeQuery = (existing: Existing, fail: (q: string) => Error | undefined = 
     });
 
 // hashing built without the config singletons; the schema already exists at the current version.
-// execute() answers as query() does, from the same mock unless a test hands in its own
+// execute() answers as query() does, from the same mock unless a test hands in its own. The
+// statements of a setup run go to the first valid pool (#179): its query() hands a statement
+// with values to execute() and one without to query(), each as the cluster would get it
 const makeHashing = (query: jest.Mock, execute: jest.Mock = query): ClusterHashing => {
+    const onPool = jest.fn((sql: string, options: object, _outcome: object, call: any) =>
+        call?.values ? execute(sql, call.values, options) : query(sql, null, options));
     const hashing = new ClusterHashing({
-        pools: [{ id: 1, name: 'a', host: 'h1', port: 3306 }, { id: 2, name: 'b', host: 'h2', port: 33061 }],
+        pools: [
+            { id: 1, name: 'a', host: 'h1', port: 3306, status: { isValid: true }, query: onPool },
+            { id: 2, name: 'b', host: 'h2', port: 33061, status: { isValid: true } }
+        ],
         query,
         execute
     } as any, 'c', { nextCheckTime: 5000, dbName: 'mdc' } as any);
@@ -70,6 +77,10 @@ describe('hashing schema: backward compatible upgrade', () => {
         expect(q).toContain('DROP PROCEDURE IF EXISTS SP_NodeInsert;');
         expect(q).toContain('create procedure SP_NodeInsert(...) ...');
         expect(q.some(s => /DROP (SCHEMA|TABLE)|SP_RemoveNode/i.test(s))).toBe(false);
+        // the statements of the steps run in the hashing schema, on the pool of the run (#179)
+        const steps = (query.mock.calls as any[][])
+            .filter(([s]) => /^(ALTER|DROP|create )/.test(s));
+        expect(steps.map(call => call[2])).toEqual(Array(5).fill({ database: 'c_mdc' }));
         hashing.stop();
     });
 
@@ -131,9 +142,11 @@ describe('hashing schema: backward compatible upgrade', () => {
                 'CALL SP_NodeInsert( ? , ? , ? , ? );',
                 'CALL SP_NodeServiceUpdate(?, ?);'
             ]);
-            executed.forEach(call => {
-                expect(call[2]).toEqual({ maxRetry: 1, database: 'c_mdc', redis: false });
-            });
+            // the statements of the setup went to the first pool, the write path to the cluster
+            expect(executed.map(call => call[2])).toEqual([
+                ...Array(5).fill({ database: 'c_mdc', execute: true }),
+                { maxRetry: 1, database: 'c_mdc', redis: false }
+            ]);
         });
 
     it('connected is true after a successful hashing check', async () => {

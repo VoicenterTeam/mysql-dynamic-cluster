@@ -18,6 +18,7 @@ import { PoolConnection } from 'mysql2';
 import { escape as escapeValue, format as formatValues } from 'sql-escaper';
 import { IPoolCall, Pool } from "../pool/Pool";
 import { abortReason } from "../utils/Abort";
+import { failureText } from "../utils/FailureText";
 import { ClusterHashing } from "./ClusterHashing";
 import { mayTryNextNode } from "./QueryRetry";
 import Metrics from "../metrics/Metrics";
@@ -238,7 +239,7 @@ export class GaleraCluster {
 
                     this.connected = true;
                     this._clusterConnect = (async () => {
-                        if (this._useClusterHashing) await this._enableHashing(generation);
+                        if (this._useClusterHashing) await this._enableHashing(generation, pool);
                         // disconnect() came while the hashing ran: no event after its own
                         if (generation !== this._generation) return;
 
@@ -403,10 +404,11 @@ export class GaleraCluster {
     /**
      * Enable hashing for cluster
      * @param generation the _generation of the connect() call: after a disconnect() no event
+     * @param passed the pool whose connect passed, on which the hashing is set up
      */
-    private async _enableHashing(generation: object | undefined) {
+    private async _enableHashing(generation: object | undefined, passed: Pool) {
         try {
-            await this._clusterHashing.connect();
+            await this._clusterHashing.connect(passed);
             // disconnect() came meanwhile: no event after its own
             if (generation !== this._generation) return;
             Events.emit('hashing_created');
@@ -1241,31 +1243,8 @@ export class GaleraCluster {
         }
     }
 
-    /**
-     * The text of a failed attempt for its log line: the message, then the code and the errno
-     * when the error has them. An error without a message, such as the AggregateError of a
-     * host name whose every address refused, is named by its text. Nothing here may throw: a
-     * getter that throws, or a value that cannot be made text, is left out
-     * @param error what the node's call was rejected with
-     * @private
-     */
-    private static _failureText(error: any): string {
-        const text = (read: () => unknown): string => {
-            try {
-                return String(read() ?? '');
-            } catch {
-                return '';
-            }
-        };
-        // undefined and null are named too, so the line does not end at the colon
-        const message = text(() => error?.message)
-            || (error === undefined || error === null ? String(error) : text(() => error));
-        const details = [['code', text(() => error?.code)], ['errno', text(() => error?.errno)]]
-            .filter(([, value]) => value !== '')
-            .map(([name, value]) => `${name} ${value}`)
-            .join(', ');
-        return [message, details && `(${details})`].filter(part => part).join(' ');
-    }
+    // the text of a failed attempt for its log line, see failureText()
+    private static readonly _failureText = failureText;
 
     /**
      * The error of a node as the caller gets it: the error of mysql2 itself, so its code,

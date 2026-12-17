@@ -158,9 +158,11 @@ describe('the schema steps of a stopped run and of the next run', () => {
             sent.push(sql.split(' ').slice(0, 2).join(' '));
             return sql.includes('FN_GetServiceNodeMapping') ? mapping : [];
         });
+        // the statements of a setup run go to the pool (#179), into the same list
         const pool = {
             status: { isValid: true },
-            multiStatementQuery: jest.fn(async () => { sent.push('routines'); })
+            multiStatementQuery: jest.fn(async () => { sent.push('routines'); }),
+            query: jest.fn((sql: string) => query(sql))
         };
         const hashing: any = new ClusterHashing(
             { query, pools: [pool] } as any, 'c', { nextCheckTime: 5000, dbName: 'x' }
