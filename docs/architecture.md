@@ -145,6 +145,10 @@ performs four actions in order:
    It then emits the `disconnected` cluster event, and resolves once
    every pool has called `pool.end`.
 
+A second `disconnect()` with no `connect()` in between does none of this:
+it only waits for the same pools (#180). A pool's own second
+`disconnect()` does nothing either (#172).
+
 ## Singletons
 
 Since 4.2.0-rc.3 (#86) each `GaleraCluster` has two things of its own,

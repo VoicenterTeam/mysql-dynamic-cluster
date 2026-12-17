@@ -173,6 +173,24 @@ Tears the cluster down in this order:
    [pool.md](pool.md#a-reset-that-is-out) (#193). With no reset out it
    resolves at once.
 
+A second `disconnect()` with no `connect()` since the last one runs none
+of these steps (#180): it disconnects no pool, calls no
+`Redis.disconnect()`, logs nothing and emits no `'disconnected'`. It
+only waits for the pools, as step 7 does, also after a `'disconnected'`
+listener threw and the first call rejected with that. When one of the
+steps 1 to 5 threw, such as `disconnect()` of a Redis client the app
+passed in, a pool may still be open, so the next `disconnect()` runs all
+the steps.
+
+Up to 4.3.1 every second call ran all the steps. Every cluster logged
+`Checking hashing in the cluster stopped` a second time, as `stop()` of
+its hashing runs with hashing on or off, and a cluster with redis also
+logged `Redis disconnected` again. A `'disconnected'` listener that
+called `disconnect()` recursed until the stack overflowed.
+
+`connect()` clears the mark first, so a `disconnect()` after it, also one
+while it runs, tears the cluster down as above.
+
 ## `on(event, callback)`
 
 `on` in [src/cluster/GaleraCluster.ts](../../src/cluster/GaleraCluster.ts).
@@ -1038,7 +1056,7 @@ itself at `debug`.
 | `connected: boolean` | [`connected`](../../src/cluster/GaleraCluster.ts) | Flipped to `true` by the first successful pool connect; reset to `false` by `disconnect()`. |
 | `pools: Pool[]` (getter) | [`pools`](../../src/cluster/GaleraCluster.ts) | Tagged `@internal`. Used by `ClusterHashing`, `ServiceNames`, and the test harness; not meant for consumers. Apps use the node API below instead. |
 | `connect(): Promise<void>` | [`connect`](../../src/cluster/GaleraCluster.ts) | Resolves on the first pool that comes up; rejects on the first failure before any success. Resolves at once without hosts. A second call without `disconnect()` settles with the cluster. |
-| `disconnect(): Promise<void>` | [`disconnect`](../../src/cluster/GaleraCluster.ts) | Resolves once each pool has called `end()` of its mysql2 pool: at once with no reset out, within `resetTimeout` with one (#193). |
+| `disconnect(): Promise<void>` | [`disconnect`](../../src/cluster/GaleraCluster.ts) | Resolves once each pool has called `end()` of its mysql2 pool: at once with no reset out, within `resetTimeout` with one (#193). A second call without `connect()` only waits for the same pools (#180). |
 | `on(event, callback)` | [`on`](../../src/cluster/GaleraCluster.ts) | Pass-through to the shared `Events` emitter. |
 | `query<T>(sql, values?, queryOptions?)` | [`query`](../../src/cluster/GaleraCluster.ts) | The full routing pipeline described above. |
 | `execute<T>(sql, values?, queryOptions?)` | [`execute`](../../src/cluster/GaleraCluster.ts) | Since 4.0.0. `query()` with the option `execute`: values bound by the server. No Redis. |

@@ -366,6 +366,190 @@ describe('a disconnect() during the hashing of the connect of the cluster', () =
     });
 });
 
+// #180: a cluster.disconnect() with no connect() since the last one finds nothing to close.
+// Before, it ran every step again: disconnect() of each pool, Redis.disconnect() with its
+// info line, and the disconnected event, also from a disconnected listener that called it
+describe('a second cluster.disconnect()', () => {
+    let disconnected = 0;
+    let onDisconnected: () => void = () => undefined;
+    beforeAll(() => {
+        const Events = require('../../src/utils/Events').default;
+        Events.on('disconnected', () => {
+            disconnected++;
+            onDisconnected();
+        });
+    });
+    beforeEach(() => {
+        disconnected = 0;
+        onDisconnected = () => undefined;
+    });
+    const Redis = require('../../src/Redis/Redis').default;
+    const Metrics = require('../../src/metrics/Metrics').default;
+    // what each step of disconnect() did so far
+    const steps = (pools: any[]) => ({
+        pools: pools.map(pool => pool.disconnect.mock.calls.length),
+        redis: Redis.disconnect.mock.calls.length,
+        unregister: Metrics.unregisterPools.mock.calls.length,
+        disconnected
+    });
+    const connected = async (pools: any[]) => {
+        const cluster = Object.assign(makeCluster(pools), { _useRedis: true });
+        const connecting = cluster.connect();
+        pools[0].connects[0].pass();
+        await connecting;
+        return cluster;
+    };
+
+    it('with no connect() in between does nothing: no step and no line', async () => {
+        const pools = [node(1), node(2)];
+        const cluster = await connected(pools);
+        await cluster.disconnect();
+        const after = steps(pools);
+        // at every level
+        const lines = () => ['debug', 'info', 'warn', 'error']
+            .map(level => (Logger as any)[level].mock.calls.length);
+        const before = lines();
+
+        await expect(cluster.disconnect()).resolves.toBeUndefined();
+
+        expect(after).toEqual({ pools: [1, 1], redis: 1, unregister: 1, disconnected: 1 });
+        expect(steps(pools)).toEqual(after);
+        expect(cluster._clusterHashing.stop).toHaveBeenCalledTimes(1);
+        expect(lines()).toEqual(before);
+    });
+
+    it('after a step threw before the pools were told runs the steps again', async () => {
+        const pools = [node(1), node(2)];
+        const cluster = await connected(pools);
+        Redis.disconnect.mockImplementationOnce(() => { throw new Error('step failed'); });
+
+        await expect(cluster.disconnect()).rejects.toThrow('step failed');
+        expect(steps(pools)).toEqual({ pools: [0, 0], redis: 1, unregister: 1, disconnected: 0 });
+        await cluster.disconnect();
+
+        expect(steps(pools)).toEqual({ pools: [1, 1], redis: 2, unregister: 2, disconnected: 1 });
+    });
+
+    it('after a pool threw tells every pool, also the ones after it', async () => {
+        const pools = [node(1), node(2), node(3)];
+        const cluster = await connected(pools);
+        pools[1].disconnect.mockImplementationOnce(() => { throw new Error('pool failed'); });
+
+        await expect(cluster.disconnect()).rejects.toThrow('pool failed');
+        expect(steps(pools).pools).toEqual([1, 1, 0]);
+        await cluster.disconnect();
+
+        expect(steps(pools)).toEqual({ pools: [2, 2, 1], redis: 2, unregister: 2, disconnected: 1 });
+    });
+
+    it('after a disconnected listener threw waits for the pools, and emits nothing', async () => {
+        const pools = [node(1)];
+        const cluster = await connected(pools);
+        let ended: () => void = () => undefined;
+        pools[0].disconnect.mockReturnValue(new Promise<void>(resolve => { ended = resolve; }));
+        onDisconnected = () => { throw new Error('listener failed'); };
+
+        await expect(cluster.disconnect()).rejects.toThrow('listener failed');
+        const second = cluster.disconnect();
+
+        expect(await stateOf(second)).toBe('pending');
+        ended();
+        expect(await stateOf(second)).toEqual({ value: undefined });
+        expect(steps(pools)).toEqual({ pools: [1], redis: 1, unregister: 1, disconnected: 1 });
+    });
+
+    it('after a connect() disconnects again', async () => {
+        const pools = [node(1)];
+        const cluster = await connected(pools);
+        await cluster.disconnect();
+        await cluster.disconnect();
+        const second = cluster.connect();
+        pools[0].connects[1].pass();
+        await second;
+
+        await cluster.disconnect();
+
+        expect(steps(pools)).toEqual({ pools: [2], redis: 2, unregister: 2, disconnected: 2 });
+        expect(cluster.connected).toBe(false);
+    });
+
+    it('before any connect(): the first one tells disconnected, the second nothing', async () => {
+        const pools = [node(1)];
+        const cluster = makeCluster(pools);
+
+        await cluster.disconnect();
+        await cluster.disconnect();
+
+        expect(steps(pools)).toEqual({ pools: [1], redis: 0, unregister: 1, disconnected: 1 });
+    });
+
+    it('from a disconnected listener does nothing, and the outer call resolves', async () => {
+        const pools = [node(1)];
+        const cluster = await connected(pools);
+        let inner = 0;
+        onDisconnected = () => {
+            inner++;
+            cluster.disconnect();
+        };
+
+        await expect(cluster.disconnect()).resolves.toBeUndefined();
+
+        expect(inner).toBe(1);
+        expect(steps(pools)).toEqual({ pools: [1], redis: 1, unregister: 1, disconnected: 1 });
+    });
+
+    it('while a pool waits for a reset resolves when the first one does (#193)', async () => {
+        const pools = [node(1), node(2)];
+        const cluster = await connected(pools);
+        let ended: () => void = () => undefined;
+        pools[1].disconnect.mockReturnValue(new Promise<void>(resolve => { ended = resolve; }));
+        const first = cluster.disconnect();
+        const second = cluster.disconnect();
+
+        expect([await stateOf(first), await stateOf(second)]).toEqual(['pending', 'pending']);
+        ended();
+
+        expect([await stateOf(first), await stateOf(second)])
+            .toEqual([{ value: undefined }, { value: undefined }]);
+        expect(steps(pools)).toEqual({ pools: [1, 1], redis: 1, unregister: 1, disconnected: 1 });
+    });
+
+    it('from a listener of pool_disconnected waits for the pools after that one too', async () => {
+        const pools = [node(1), node(2)];
+        const cluster = await connected(pools);
+        let ended: () => void = () => undefined;
+        let inner: Promise<void> = Promise.resolve();
+        // a pool emits its event inside its disconnect()
+        pools[0].disconnect.mockImplementation(() => {
+            inner = cluster.disconnect();
+            return Promise.resolve();
+        });
+        pools[1].disconnect.mockReturnValue(new Promise<void>(resolve => { ended = resolve; }));
+        const outer = cluster.disconnect();
+
+        expect([await stateOf(inner), await stateOf(outer)]).toEqual(['pending', 'pending']);
+        ended();
+
+        expect([await stateOf(inner), await stateOf(outer)])
+            .toEqual([{ value: undefined }, { value: undefined }]);
+        expect(steps(pools)).toEqual({ pools: [1, 1], redis: 1, unregister: 1, disconnected: 1 });
+    });
+
+    it('during a connect() after a disconnect() still stops that connect()', async () => {
+        const pools = [node(1)];
+        const cluster = await connected(pools);
+        await cluster.disconnect();
+        const second = cluster.connect();
+
+        await cluster.disconnect();
+        pools[0].connects[1].pass();
+
+        expect(await stateOf(second)).toEqual({ value: undefined });
+        expect(cluster.connected).toBe(false);
+        expect(steps(pools)).toEqual({ pools: [2], redis: 2, unregister: 2, disconnected: 2 });
+    });
+});
+
 // The 'connected' event is emitted by the connect of the cluster. Events is one emitter per
 // module, so the listener throws only while the test asks it to
 describe('a connected listener that throws', () => {

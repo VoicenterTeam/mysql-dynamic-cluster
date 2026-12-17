@@ -76,6 +76,10 @@ export class GaleraCluster {
     // a new object at every disconnect(): a connect() called before it no longer changes the
     // cluster
     private _generation?: object;
+    // from a disconnect() until the next connect(): another disconnect() has nothing to close
+    private _disconnected = false;
+    // what that disconnect() resolves with: another one before the next connect() returns it
+    private _closed?: Promise<void>;
 
     // the promise behind `ready`, and its resolver until a connect() call takes it
     private _ready: Promise<INodeReadyResult[]>;
@@ -186,6 +190,7 @@ export class GaleraCluster {
      * Connect all cluster pools what created from host information in config
      */
     public async connect(): Promise<void> {
+        this._disconnected = false;
         // the connection metrics of the pools are reported from here until disconnect()
         Metrics.registerPools(this._pools, this._context?.clusterName);
         // the first call resolves the promise `ready` already handed out, a later call a new one
@@ -413,21 +418,37 @@ export class GaleraCluster {
 
     /**
      * Disconnect all cluster pools. Resolves once each pool ended its mysql2 pool: a pool with
-     * a reset out waits for it, within resetTimeout, see Pool.disconnect() (#193)
+     * a reset out waits for it, within resetTimeout, see Pool.disconnect() (#193). A second call
+     * with no connect() in between only waits for the same pools: no pool is disconnected
+     * again, no Redis.disconnect() and no disconnected event, also for a listener that calls
+     * it (#180). After a call that a step failed before every pool was told, the next one runs
+     * the steps again
      */
     public async disconnect() {
-        this._logger.debug("disconnecting all pools");
-        this.connected = false;
-        this._generation = {};
-        this._clusterConnect = undefined;
-        this._connecting = undefined;
-        Metrics.unregisterPools(this._pools);
-        this._clusterHashing?.stop();
-        // the client is one per process: only a cluster that enabled redis closes it
-        if (this._useRedis) Redis.disconnect();
-        const closed = this._pools.map((pool) => pool.disconnect());
+        if (this._disconnected) return this._closed;
+        this._disconnected = true;
+        // What each pool returns. Read only after the steps below ran, so a call that a
+        // listener of pool_disconnected makes in between waits for every pool too
+        const closed: Promise<void>[] = [];
+        this._closed = Promise.resolve().then(() => Promise.all(closed)).then(() => undefined);
+        try {
+            this._logger.debug("disconnecting all pools");
+            this.connected = false;
+            this._generation = {};
+            this._clusterConnect = undefined;
+            this._connecting = undefined;
+            Metrics.unregisterPools(this._pools);
+            this._clusterHashing?.stop();
+            // the client is one per process: only a cluster that enabled redis closes it
+            if (this._useRedis) Redis.disconnect();
+            this._pools.forEach((pool) => closed.push(pool.disconnect()));
+        } catch (error) {
+            // such as disconnect() of a Redis client of the app: a pool may still be open
+            this._disconnected = false;
+            throw error;
+        }
         Events.emit('disconnected');
-        await Promise.all(closed);
+        await this._closed;
     }
 
     /**

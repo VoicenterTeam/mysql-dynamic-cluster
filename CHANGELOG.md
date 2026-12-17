@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A second `cluster.disconnect()` does nothing** (#180). A `disconnect()` with no `connect()` since the last one disconnects no pool, calls no `Redis.disconnect()`, logs nothing and emits no `disconnected`. It only waits for the pools as the first one does, also for one whose reset is out (#193). When a step of the first one throws before every pool was told, such as `disconnect()` of a Redis client the app passed in, the next one runs all the steps, as in 4.3.1. In 4.3.1 every second call did: every cluster logged `Checking hashing in the cluster stopped` a second time, and a cluster with Redis also logged `Redis disconnected` again. A `disconnected` listener that calls `cluster.disconnect()` no longer recurses until the stack overflows. `connect()` clears the mark first, so a `disconnect()` during a `connect()` still stops it.
+
 ## 4.3.1 (2026-12-16)
 
 The same code as 4.3.1-rc.5, which vc-dal tested with its whole test suite, its MySQL contract suite and its three-node Galera contract suite.
