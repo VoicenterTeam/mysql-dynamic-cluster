@@ -3,7 +3,7 @@
 The `Redis` singleton is an **optional** query-result cache that sits in
 front of the pool retry loop. When enabled, `GaleraCluster.query` first
 asks Redis for a cached result keyed by the post-format SQL string and
-the database it runs in; on a
+the database it asks for; on a
 hit (and if the in-payload freshness check passes) it returns the cached
 rows without ever touching MySQL. On a miss the query falls through to
 the normal pool loop and `Pool.query` writes the successful result back

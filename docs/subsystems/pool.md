@@ -359,8 +359,8 @@ successful result is serialised into an `IRedisData`:
 `Redis.set(key, JSON.stringify(redisData), queryOptions.redisExpire)`
 writes the entry with the key-level TTL set to `redisExpire`
 seconds. The key is the raw SQL string with the database the query asked for,
-its option or the one of the pool, in front (#206), and before that the timezone of the cluster when it has
-one, see
+its option or the one of the pool, in front (#206), and before that the
+timezone of the cluster when it has one, see
 [redis-cache.md](redis-cache.md#key-derivation). A bound statement never gets
 here: the cluster turns `redis` off for `execute`.
 

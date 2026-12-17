@@ -1,6 +1,6 @@
 /**
  * What a result of query() is cached under in Redis, before Redis hashes it: the timezone of the
- * cluster and the database the query runs in, each left out when there is none, in front of the
+ * cluster and the database the query asks for, each left out when there is none, in front of the
  * text. The rows hold each DATETIME, DATE and TIMESTAMP as the Date that timezone read, so a
  * cluster in another timezone, or an app that set or changed the setting, must not get them
  * (#196). The same text on another database gives other rows (#206). With neither it is the text
@@ -9,7 +9,7 @@
  * different TZ share their entries, as two without the setting do
  * @param text the text of the query, its values written in
  * @param timezone the timezone of the cluster, defaultPoolSettings.timezone
- * @param database the database the query runs in. Left out or empty: none, or not known
+ * @param database the database the query asks for. Left out or empty: none
  */
 export function cacheKey(text: string, timezone?: string, database?: string): string {
     const zone = timezone === undefined ? '' : `\u0000timezone ${timezone}\u0000`;

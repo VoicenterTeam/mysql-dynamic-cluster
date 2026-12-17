@@ -936,7 +936,7 @@ export class GaleraCluster {
      * The key of the result of a query() in Redis: the one Pool.query() writes it under
      * @param text the text of the query, its values written in
      * @param queryOptions the options of the query, for its database
-     * @param database the one it runs on when it names none
+     * @param database the one to take when it names none
      * @private
      */
     private _cacheKey(text: string, queryOptions: IQueryOptions, database: string): string {
