@@ -11,7 +11,9 @@ import { failureText } from "../utils/FailureText";
 import { IServiceNodeMap } from "../types/PoolInterfaces";
 import { readFileSync, readdirSync }  from 'fs'
 import { join, parse } from "path";
-import { IClusterHashingSettings, ISQLLocations } from "../types/ClusterHashingInterfaces";
+import {
+    IClusterHashingSettings, ISetupRun, ISQLLocations
+} from "../types/ClusterHashingInterfaces";
 
 export class ClusterHashing {
     public connected: boolean = false;
@@ -26,17 +28,8 @@ export class ClusterHashing {
     // the schema steps that run, also those of a run that stop() ended: the next run waits for
     // them, so the statements of two runs never interleave
     private _steps?: Promise<void>;
-    // The pool every statement of a setup run goes to, chosen when the run first needs one.
-    // Galera applies DDL on the node that ran it before the statement returns, and on the other
-    // nodes a little later, so a statement right after it on another node could find no schema,
-    // table or routine yet (#179). The checks of the timer go through the cluster
-    private _setupPool?: Pool;
-    // the pool whose connect started the run: after a reconnect the others can still look valid
-    // from before the disconnect(), with their mysql2 pool ended
-    private _passedPool?: Pool;
-    // The last statement of _setupQuery() failed. Read only after the first one of a run, which
-    // sets it
-    private _setupFailed = false;
+    // the state of the last setup run, a new one for each run
+    private _setup: ISetupRun = { failed: false, unwritten: new Set() };
 
     // Next time for hashing check
     private readonly _nextCheckTime: number;
@@ -102,8 +95,7 @@ export class ClusterHashing {
             if (run !== this._checkRun) return;
             // a stop() before this turned the check timer off for good otherwise
             this._timer.activate();
-            this._setupPool = undefined;
-            this._passedPool = passed;
+            this._setup = { passed, failed: false, unwritten: new Set() };
             if (!await this._isDatabaseVersionEquals()) {
                 await this._setupQuery(`DROP SCHEMA IF EXISTS ${this._database};`);
                 await this._createDB();
@@ -121,7 +113,7 @@ export class ClusterHashing {
         if (run !== this._checkRun) return;
         // The first check reads the function the steps made, so it asks the same node. When that
         // node went down after the schema was there, another one can answer
-        await this._checkHashing(this._setupPool && !this._setupPoolGone());
+        await this._checkHashing(this._setup.pool && !ClusterHashing._isGone(this._setup));
     }
 
     /**
@@ -130,8 +122,8 @@ export class ClusterHashing {
      * answers everything invalid, and the run would end with the schema half built
      * @private
      */
-    private _setupPoolGone(): boolean {
-        return this._setupFailed && !this._setupPool.status.isValid;
+    private static _isGone(setup: ISetupRun): boolean {
+        return setup.failed && !setup.pool.status.isValid;
     }
 
     /**
@@ -143,14 +135,15 @@ export class ClusterHashing {
      * @private
      */
     private _onePool(): Pool {
-        if (this._setupPool) {
-            if (!this._setupPoolGone()) return this._setupPool;
-            throw new Error(`Pool ${this._setupPool.name} went down during the hashing setup`);
+        const setup = this._setup;
+        if (setup.pool) {
+            if (!ClusterHashing._isGone(setup)) return setup.pool;
+            throw new Error(`Pool ${setup.pool.name} went down during the hashing setup`);
         }
-        const pool = [this._passedPool, ...this._cluster.pools]
+        const pool = [setup.passed, ...this._cluster.pools]
             .find(candidate => candidate?.status.isValid);
         if (!pool) throw new Error("No valid node to create the hashing database on");
-        this._setupPool = pool;
+        setup.pool = pool;
         this._logger.info(`Cluster hashing sets up ${this._database} on pool ${pool.name}`);
         return pool;
     }
@@ -167,12 +160,13 @@ export class ClusterHashing {
     private async _setupQuery(sql: string, database?: string, values?: unknown[]): Promise<any> {
         const options = { ...(database && { database }), ...(values && { execute: true }) };
         const pool = this._onePool();
+        const setup = this._setup;
         try {
             const result = await pool.query(sql, options, {}, values ? { values } : {});
-            this._setupFailed = false;
+            setup.failed = false;
             return result;
         } catch (e) {
-            this._setupFailed = true;
+            setup.failed = true;
             this._logger.error(`Query failed in pool ${pool.name}: ${failureText(e)}`);
             throw e;
         }
@@ -195,8 +189,10 @@ export class ClusterHashing {
      * @param nodeId pool where hashing data
      */
     public async updateNodeForService(serviceId: number, nodeId: number) {
+        const sql = 'CALL SP_NodeServiceUpdate(?, ?);';
+        const values = [serviceId, nodeId];
         try {
-            await this._cluster.execute('CALL SP_NodeServiceUpdate(?, ?);', [serviceId, nodeId], {
+            await this._cluster.execute(sql, values, {
                 maxRetry: 1,
                 database: this._database,
                 redis: false
@@ -204,9 +200,31 @@ export class ClusterHashing {
 
             this._serviceNodeMap.set(serviceId, nodeId);
         } catch (e) {
-            this._logger.error(e.message);
+            // A node that has not yet applied the node rows (1452) or the procedure (1305) the
+            // setup wrote: Galera applies them there a little after they returned (#185). Once
+            // more on the node of the setup, which has them unless their write failed in the
+            // setup. The call is an upsert
+            const { pool, unwritten } = this._setup;
+            const behind = ClusterHashing._behindCodes.has(e?.errno) && !unwritten.has(nodeId);
+            if (!behind || !pool?.status.isValid || e?.nodeId === pool.id) {
+                return this._logger.error(e.message);
+            }
+            try {
+                await pool.query(sql, { database: this._database, execute: true }, {}, { values });
+                this._serviceNodeMap.set(serviceId, nodeId);
+                this._logger.debug(`Node ${e.nodeId} had not yet applied the hashing setup ` +
+                    `(${e.code}): service ${serviceId} written on pool ${pool.name}`,
+                    { serviceId, behindNodeId: e.nodeId, code: e.code, pool: pool.name });
+            } catch (again) {
+                // the row or the procedure is missing there too: the setup could not write it
+                if (ClusterHashing._behindCodes.has(again?.errno)) unwritten.add(nodeId);
+                this._logger.error(`Query failed in pool ${pool.name}: ${failureText(again)}`);
+            }
         }
     }
+
+    // the errors of a node that has not yet applied what the setup wrote, see updateNodeForService
+    private static readonly _behindCodes = new Set([1452, 1305]);
 
     /**
      * Get node / pool from hashing by service ID

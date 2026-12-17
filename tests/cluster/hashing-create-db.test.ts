@@ -244,6 +244,34 @@ describe('a setup run of ClusterHashing.connect()', () => {
             hashing.stop();
         });
 
+    // The first check of a run comes after its steps, so the next run does not wait for it. Its
+    // failure must not end that run when its pool turned invalid but answers
+    it('the late first check of a stopped run does not end the next run', async () => {
+        const { pools, hashing } = setup(true);
+        const answer = pools[1].query.getMockImplementation();
+        let failCheck: (error: Error) => void;
+        pools[1].query.mockImplementation((sql: string) => sql.includes('AS Result')
+            ? new Promise((_resolve, reject) => { failCheck = reject; }) : answer(sql));
+        const first = hashing.connect(pools[1]);
+        for (let i = 0; i < 100 && !failCheck; i++) await Promise.resolve();
+        hashing.stop();
+
+        // between two statements of the next run: an answer of its own would clear the mark
+        const insertNodes = hashing._insertNodes.bind(hashing);
+        hashing._insertNodes = async () => {
+            pools[2].status.isValid = false;
+            failCheck(new Error('silent'));
+            await first;
+            return insertNodes();
+        };
+        await hashing.connect(pools[2]);
+
+        const rows = pools[2].query.mock.calls.filter(([sql]: string[]) => sql.startsWith('CALL'));
+        expect(rows).toHaveLength(3);
+        expect(hashing.connected).toBe(true);
+        hashing.stop();
+    });
+
     // the version read of a schema that is fine: no other node may get the drop
     it('its pool goes down under the version read: rejects, and drops the schema nowhere',
         async () => {
@@ -284,4 +312,141 @@ describe('a setup run of ClusterHashing.connect()', () => {
         expect(pools[2].multiStatementQuery).toHaveBeenCalledTimes(3);
         hashing.stop();
     });
+});
+
+// #185. The write of a pin goes through the cluster. A node that has not yet applied the node
+// rows or the procedure the setup wrote answers 1452 or 1305: the write goes once more, to the
+// pool of the setup, which has them. Any other failure is logged as before
+describe('updateNodeForService on a node that has not caught up', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+    beforeEach(() => jest.clearAllMocks());
+
+    const failure = (errno: number, nodeId: number) =>
+        Object.assign(new Error('failed with ' + errno), { errno, code: 'E' + errno, nodeId });
+    // connected, with pools[1] as the pool of the setup; the cluster fails the write with `error`.
+    // The node that failed (3 in most rows) is not the one the service is pinned to (2)
+    const connected = async (error: Error) => {
+        const pools = [pool(1, false), pool(2, true), pool(3, true)];
+        pools.forEach(candidate => {
+            candidate.query = jest.fn(async (sql: string) =>
+                sql.includes('FN_GetServiceNodeMapping') ? [{ Result: [] }] : []);
+        });
+        const hashing = makeHashing(pools);
+        hashing._cluster.execute = jest.fn().mockRejectedValue(error);
+        await hashing.connect();
+        expect(hashing.connected).toBe(true);
+        jest.clearAllMocks();
+        return { pools, hashing };
+    };
+    const ONCE_MORE = ['CALL SP_NodeServiceUpdate(?, ?);', { database: 'c_x', execute: true }, {},
+        { values: [5, 2] }];
+
+    it.each([1452, 1305])('%s from another node: once more on the pool of the setup, pinned',
+        async errno => {
+            const { pools, hashing } = await connected(failure(errno, 3));
+
+            await hashing.updateNodeForService(5, 2);
+
+            expect(hashing._cluster.execute).toHaveBeenCalledTimes(1);
+            expect(pools[1].query.mock.calls).toEqual([ONCE_MORE]);
+            expect(hashing.getNodeByService(5)).toBe(2);
+            expect(Logger.error).not.toHaveBeenCalled();
+            expect((Logger.debug as jest.Mock).mock.calls).toEqual([[
+                `Node 3 had not yet applied the hashing setup (E${errno}): ` +
+                    'service 5 written on pool node2',
+                { serviceId: 5, behindNodeId: 3, code: 'E' + errno, pool: 'node2' }
+            ]]);
+            hashing.stop();
+        });
+
+    it.each([
+        ['another error', () => failure(1213, 3), () => undefined],
+        ['the pool of the setup is not valid', () => failure(1452, 3),
+            (pools: any[]) => { pools[1].status.isValid = false; }],
+        ['the error came from the pool of the setup', () => failure(1452, 2), () => undefined]
+    ])('%s: logged, not sent again, not pinned', async (_name, error, change) => {
+        const { pools, hashing } = await connected(error());
+        change(pools);
+
+        await hashing.updateNodeForService(5, 2);
+
+        expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 0, 0]);
+        expect(hashing.getNodeByService(5)).toBeUndefined();
+        expect(Logger.error).toHaveBeenCalledTimes(1);
+        hashing.stop();
+    });
+
+    it('an earlier pool turned valid after the setup: once more on the pool of the setup',
+        async () => {
+            const { pools, hashing } = await connected(failure(1452, 3));
+            pools[0].status.isValid = true;
+
+            await hashing.updateNodeForService(5, 2);
+
+            expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 1, 0]);
+            expect(hashing.getNodeByService(5)).toBe(2);
+            hashing.stop();
+        });
+
+    it('no setup run yet: logged, not sent again', async () => {
+        const pools = [pool(1, true), pool(2, true)];
+        const hashing = makeHashing(pools);
+        hashing._cluster.execute = jest.fn().mockRejectedValue(failure(1452, 2));
+
+        await hashing.updateNodeForService(5, 2);
+
+        expect(pools.map(candidate => candidate.query.mock.calls.length)).toEqual([0, 0]);
+        expect(hashing.getNodeByService(5)).toBeUndefined();
+        expect(Logger.error).toHaveBeenCalledTimes(1);
+    });
+
+    it('the second attempt fails too: its error is logged, not pinned', async () => {
+        const { pools, hashing } = await connected(failure(1452, 3));
+        pools[1].query.mockRejectedValueOnce(
+            Object.assign(new Error('failed again'), { code: 'ETIMEDOUT' }));
+
+        await hashing.updateNodeForService(5, 2);
+
+        expect(pools[1].query).toHaveBeenCalledTimes(1);
+        expect(hashing.getNodeByService(5)).toBeUndefined();
+        expect((Logger.error as jest.Mock).mock.calls)
+            .toEqual([['Query failed in pool node2: failed again (code ETIMEDOUT)']]);
+        // the row may be there all the same: the next write that meets a node behind goes again
+        await hashing.updateNodeForService(5, 2);
+        expect(pools[1].query).toHaveBeenCalledTimes(2);
+        expect(hashing.getNodeByService(5)).toBe(2);
+        hashing.stop();
+    });
+
+    // The write of the node row failed in the setup, so no node has it. Without this each query
+    // of a service on that node would write twice, and fail twice, for as long as it runs
+    it.each([1452, 1305])('the pool of the setup answers %s too: not sent again for that node ' +
+        'until the next setup', async errno => {
+            const { pools, hashing } = await connected(failure(errno, 3));
+            const answer = pools[1].query.getMockImplementation();
+            let lacking = true;
+            pools[1].query.mockImplementation(async (sql: string, ...rest: any[]) => {
+                if (lacking && sql.includes('SP_NodeServiceUpdate') && rest[2].values[1] === 3) {
+                    throw failure(errno, 2);
+                }
+                return answer(sql);
+            });
+            const second = () => pools[1].query.mock.calls
+                .filter(([sql]: string[]) => sql.includes('SP_NodeServiceUpdate')).length;
+
+            for (let i = 0; i < 3; i++) await hashing.updateNodeForService(5, 3);
+            expect([hashing._cluster.execute.mock.calls.length, second()]).toEqual([3, 1]);
+
+            // a node whose row is there is not held back
+            await hashing.updateNodeForService(6, 2);
+            expect([hashing.getNodeByService(6), second()]).toEqual([2, 2]);
+
+            hashing.stop();
+            lacking = false;
+            await hashing.connect(pools[1]);
+            await hashing.updateNodeForService(5, 3);
+            expect([hashing.getNodeByService(5), second()]).toEqual([3, 3]);
+            hashing.stop();
+        });
 });

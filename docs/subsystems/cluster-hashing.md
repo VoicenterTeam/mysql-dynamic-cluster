@@ -120,8 +120,8 @@ the `operation.duration` of the pool. A failed one is logged as
 three multi-statement payloads of `_createDB` go through
 `pool.multiStatementQuery` instead: a failed one is logged with its
 message alone. The run logs the name of its pool at `info`. The checks of
-the timer after the run, and `updateNodeForService`, still go through the
-cluster.
+the timer after the run, and the first write of `updateNodeForService`,
+still go through the cluster.
 
 Before, each of these statements went to one node too, but not always the
 same one. The three multi-statement payloads of `_createDB` ran on the
@@ -135,9 +135,9 @@ returns, and on the other nodes a little later. Under load the
 The run never moves to another pool. When the node of the pool goes down,
 every statement left fails at once, where a node that went silent would
 hold each of them for the connect timeout. Down means that the pool is not
-valid and its last statement failed. A pool that turns invalid while its
-node still answers, such as after one check with too many running
-threads, finishes the run. With the node down:
+valid and the last statement of the run failed. A pool that turns invalid
+while its node still answers, such as after one check with too many
+running threads, finishes the run. With the node down:
 - In the version check, the drop or `_createDB` that ends the run, with
   hashing off until the next `connect`. The drop goes to no other node, so
   a version read that failed with its node drops no schema elsewhere.
@@ -262,6 +262,28 @@ database, through `cluster.execute()` since 4.0.0, then writes the same `(servic
 `_serviceNodeMap` so subsequent reads observe the update without
 waiting for the next refresh tick. Errors are caught and logged; the
 caller never sees a failure from the hashing write.
+
+**A node that has not caught up (#185).** Galera applies the node rows and
+the procedures of the setup on the other nodes a little after they
+returned, so the first writes after a setup can reach a node that has not
+applied them: `SP_NodeServiceUpdate` then fails with 1452 (no such node
+row, the foreign key of `node_services`) or 1305 (no such procedure). On
+those two codes, when the error came from another node and the pool of the
+last setup run is valid, the write goes once more to that pool, as
+`pool.query` with the values bound by the server. That pool has the rows
+and the procedures, unless writing them failed in the setup, such as a
+node row after the node of the setup went down. Then it answers with one
+of the two codes as well, and gets no more second writes for that node
+until the next setup run: the first write alone is sent and logged, as
+before #185. The procedure is an upsert, so a second write is safe. A pass
+pins the service as above and logs a `debug` line; a failure of that
+second write is logged at `error` with the name of the pool and the code,
+as a failed statement of the setup is. The cluster's own `Query failed in
+pool` line for the first write stays either way. Before, the write was
+only logged, and the next query of that service wrote again. Not covered:
+1049, unknown database, from the `USE` of the pool on a node that has not
+yet applied `CREATE SCHEMA`; the same lag, rarer, and the next query of
+that service writes again.
 
 The fallback service id (`0` / `${clusterName}_mdc`) inserted by
 `GaleraCluster.query` when the caller supplies neither `serviceId`
