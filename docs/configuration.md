@@ -31,7 +31,7 @@ Base configuration applied to every host in `hosts`.
 |---|---|---|
 | `user` | `string` | `''` |
 | `password` | `string` | `''` |
-| `database` | `string` | `''` |
+| `database` | `string`. With none, a query with no `database` option runs on the database its connection is on, which an earlier caller may have chosen: pass `database` or write `schema.table`, see [subsystems/pool.md](subsystems/pool.md#the-session-of-a-connection) | `''` |
 | `port` | `number` | `3306` |
 | `connectionLimit` | `number` | `10` |
 | `minConnections` | `number` | `1` |

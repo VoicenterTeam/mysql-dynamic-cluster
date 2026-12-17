@@ -412,6 +412,17 @@ describe('one connection for every statement of fn', () => {
         // the OK header of the USE tells the sql_mode: no DO 0
         expect(n1.app().slice(0, 3)).toEqual(['USE `other`', CALL, READ]);
     });
+
+    // #186: MySQL refuses a USE with an empty name, so fn did not run
+    it('a pool with no database: no USE before fn, also when the connection is on one',
+        async () => {
+            const { cluster, n1 } = await twoNodes({ database: '' });
+            await cluster.query(READ, undefined, { redis: false, database: OTHER });
+
+            await cluster.withConnection(callAndRead);
+
+            expect(n1.app().slice(0, 4)).toEqual(['USE `other`', READ, CALL, READ]);
+        });
 });
 
 describe('execute binds its values', () => {

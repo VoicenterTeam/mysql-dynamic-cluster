@@ -341,7 +341,9 @@ out of order on the reset: the connection is destroyed at once, not after `reset
 The next caller,
 a `getConnection()` or a query of the cluster, gets the connection only after the reset was
 answered. A query of the cluster sends `USE` before it, since the cluster does not know which
-database you left the connection on.
+database you left the connection on. On a pool with no `database`, a query with none sends no
+`USE` and runs on the database you left (#186). Pass `database` with each query there, or
+write `schema.table`.
 
 The first `release()` does that. A second one does nothing, until a later `getConnection()`
 hands out the same connection again: the object then belongs to that caller.
@@ -475,7 +477,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `retryNotReady` | `true` | Run `fn` again on the next node after its first statement got 1047, see [Which node](#which-node-of-withconnection). `false`: the 1047 goes to `fn` as any other error. |
 | `maxRetry` | `errorRetryCount` | How many nodes the call may try, as for `query()`. |
 | `timeout` | `queryTimeout` | The time limit of each statement of `fn`, in ms, of the `USE` before `fn`, and of the `DO 0` a `conn.query()` with values in its text may send first. Not of the whole call. `0` means none. |
-| `database` | the one of the pool | The database the connection is on when `fn` gets it. |
+| `database` | the one of the pool | The database the connection is on when `fn` gets it. With none here and none for the pool no `USE` is sent: `fn` gets the connection on the database an earlier caller left it on, or on none (#186). Pass `database` there, or write `schema.table`. |
 | `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
 
 There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
@@ -593,8 +595,9 @@ the execute of the `CALL`, the `SELECT`, and the reset at the release, which run
 call resolved. The reset drops the prepared statement, so each call prepares it again. A
 reply whose header says the session state changed, bit `0x4000`, makes the database unknown,
 and the next call sends `USE` first: the reply to a `USE` in `fn` has it, and so may a
-procedure of another database or one that sets a tracked variable. On 4.3.1-rc.4 the same
-call took six: a `USE` and a `DO 0` before `fn` as well.
+procedure of another database or one that sets a tracked variable. On a pool with no
+`database`, a call with none sends no `USE`, and runs on the database `fn` left (#186). On
+4.3.1-rc.4 the same call took six: a `USE` and a `DO 0` before `fn` as well.
 
 A `USE` in `fn` goes unseen when its reply has no such bit, or when the pool never reads it:
 on a server with `session_track_schema=OFF`, after `fn` set `session_track_schema` off itself,

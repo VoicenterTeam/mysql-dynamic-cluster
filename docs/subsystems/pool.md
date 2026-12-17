@@ -457,6 +457,33 @@ every other command of the pool. `query()` and
   times out rejects with `sent: false`, and the next node may be tried. A
   timed-out one destroys the connection with its socket, as a timed-out
   statement does.
+- **A pool with no database.** `database: ''`, the default. A statement
+  with no database sends no `USE` there (#186) and runs on the database
+  its connection is on: the one the last `USE` put it on, through the
+  `database` option of any earlier caller or a `USE` of the app. It
+  differs from connection to connection, and a new one is on none. **So a
+  table name with no schema in front of it can reach a database that
+  another caller chose. On such a pool, pass `database` or write
+  `schema.table`.** MySQL has no `USE` back to no database, and answers
+  one with an empty name with 1046, no database selected.
+
+  Before, a statement with no database sent that `USE` once its connection
+  had been on a database, had been lent through `getConnection()`, or had
+  a reply whose header said the session changed (such as after a
+  `SET time_zone`). That attempt failed with `sent: false`: the call went
+  to the next node, or was rejected when none was left. It also failed the
+  legacy health check, which asks through the pool,
+  `multiStatementQuery()`, `withConnection()`, and the drop of a hashing
+  schema at another version.
+
+  A text `execute()` prepared may belong to another database while the one
+  of the connection is not known. The borrow closes such texts, so they
+  run where a text query would, and each `cluster.execute()` and each
+  `withConnection()` call prepares again. Only a statement with a
+  `database` option makes the database known again on such a pool, and a
+  reset keeps it unknown. So after a `getConnection()`, or a reply that
+  said the session changed, that lasts until such a statement, often for
+  the life of the connection.
 - **Dirty**, until the next reset: after an error reply on a connection
   that is still alive, since an error reply carries no status flags, or
   after an OK header with bit 1 (a transaction is open) set or bit 2
@@ -484,16 +511,18 @@ every other command of the pool. `query()` and
 - **A reset keeps the database.** `COM_RESET_CONNECTION` does not change
   the current database of the session, so the state keeps it.
 - **A `USE` of the app.** A statement can change the database itself: a
-  `USE` the app sends through `query()`, or one in a multi-statement. An OK
-  header with bit `0x4000` (session state changed) makes the database of
-  the connection unknown, so the next query sends `USE` first. Only
-  `serverStatus` is read. The bit comes from session tracking, which mysql2
-  asks for and MySQL 8 has on by default. It costs one extra `USE` after
-  each tracked change of the session, and on a server that tracks GTIDs
-  (`session_track_gtids`) after every write. With
-  `session_track_schema=OFF` the pool cannot see such a `USE`: an app must
-  not send `USE` through `query()` there, and should use the `database`
-  option instead.
+  `USE` the app sends through `query()`, or one in a multi-statement. An
+  OK header with bit `0x4000` (session state changed) makes the database
+  of the connection unknown, so the next query sends `USE` first, unless
+  it has no database and the pool has none. Only `serverStatus` is read.
+  The bit comes from session tracking, which mysql2 asks for and MySQL 8
+  has on by default. It costs one extra `USE` after each tracked change of
+  the session, and on a server that tracks GTIDs (`session_track_gtids`)
+  after every write. With `session_track_schema=OFF` the pool cannot see
+  such a `USE`: an app must not send `USE` through `query()` there, and
+  should use the `database` option instead. Nor does it see there that a
+  `DROP SCHEMA` of the database a connection is on left it on none: the
+  next statement for that database goes without a `USE` and gets 1046.
 - **The texts of `execute`.** Since 4.0.0 (#91). mysql2 keeps one
   prepared statement per text and connection, whatever the database, and
   the server runs it in the database it was prepared in. `executed()`
@@ -570,7 +599,8 @@ every other command of the pool. `query()` and
   through the borrow, which resets the connection before it goes back, see
   [Borrow](#borrow-taking-and-giving-back-a-connection). A reset that fails
   or runs out of time destroys it. A query or a transaction of the cluster
-  that gets it then sends `USE`, since the database is still unknown.
+  that gets it then sends `USE`, since the database is still unknown. On a
+  pool with no database, one with none runs on the database the app left.
   `prepare()` still resets a connection that is dirty when it is drawn,
   bounded the same way and with `sent: false` when that fails, but the
   release of a lent connection leaves none such.

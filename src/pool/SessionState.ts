@@ -107,9 +107,10 @@ export class SessionState {
 
     /**
      * The app takes the connection. The pool sees neither the USE nor the transaction it may
-     * send, so the next statement of the pool on it gets a reset and a USE first. The
-     * statements execute() prepared are closed first: an execute() of the app with the same
-     * text would run in the database they were prepared in
+     * send, so the next statement of the pool on it gets a reset and a USE first. With no
+     * database for it and none for the pool it gets no USE, see prepare(). The statements
+     * execute() prepared are closed first: an execute() of the app with the same text would
+     * run in the database they were prepared in
      */
     public lend(connection: mysql.PoolConnection): void {
         const session = this._sessions.get(connection);
@@ -125,7 +126,8 @@ export class SessionState {
      * was not sent: a reset that failed or ran out of time has destroyed the connection by
      * then, and a USE or DO 0 that failed left it dirty
      * @param database left out or empty: the one of the pool, as the change of user of earlier releases
-     * took it
+     * took it. When the pool has none either, no USE: the statement runs on the database the
+     * connection is on, which may be none (#186)
      * @param timeout timeout of the USE and the DO 0, the one of the query. 0 means none
      * @param valuesInText the statement has values written into its text: see
      * noBackslashEscapes()
@@ -147,6 +149,17 @@ export class SessionState {
             });
         };
         const use = () => {
+            // MySQL has no USE back to no database, and answers one with an empty name with
+            // 1046, no database selected (#186). The statement runs on the database the
+            // connection is on. While that one is not known, a text execute() prepared may
+            // belong to another: closed, so it is prepared again. Once it is known, the USE
+            // below that made it known closed the texts of any other
+            if (!database) {
+                if (session.database === undefined) {
+                    SessionState._closeStatements(connection, session);
+                }
+                return learnMode();
+            }
             if (session.database === database) return learnMode();
             // A statement prepared in another database must not run in this one. Back in the
             // one they were prepared in, such as after a header with 0x4000, they stay
@@ -221,7 +234,8 @@ export class SessionState {
     public executed(connection: mysql.PoolConnection, sql: string): void {
         const session = this._session(connection);
         const texts = session.statements ??= new Set<string>();
-        // prepare() just made it the database of the session
+        // prepare() just made it the database of the session, or, for a statement with no
+        // database on a pool with none, left the one the connection is on, maybe not known
         session.statementsIn = session.database;
         // to the end: the order is the one of the last use, as in the cache of mysql2
         texts.delete(sql);
@@ -264,10 +278,11 @@ export class SessionState {
 
     /**
      * The rule for the database alone: a header that says the session state changed makes
-     * the database of the connection unknown, so the next statement sends USE first. Inside a
-     * transaction of multiStatementQuery() only this rule applies, since every header there
-     * says a transaction is open. Every reply counts toward resetAfterStatements: the reply
-     * that reaches it makes the connection dirty
+     * the database of the connection unknown, so the next statement sends USE first, unless
+     * it has no database and the pool has none, see prepare(). Inside a transaction of
+     * multiStatementQuery() only this rule applies, since every header there says a
+     * transaction is open. Every reply counts toward resetAfterStatements: the reply that
+     * reaches it makes the connection dirty
      * @param result the reply of mysql2
      */
     public observeDatabase(connection: object, result?: unknown): void {
