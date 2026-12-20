@@ -50,11 +50,12 @@ Pool construction, in the constructor:
 3. Every host gets a `Pool`, constructed with `(poolSettings,
    clusterName, context)`. A host without `host` never gets here: the settings
    schema rejects it.
-4. Since 4.1.1 the constructor logs a `warn` for a host whose id is
-   negative, not an integer, the id of another host too, or above 127 with
-   `useClusterHashing` on, also an id it gave. The id is kept as it is. A
-   host gets one `warn` at most: the line about a replaced `0` says it
-   too. See [`hosts`](../configuration.md#hosts).
+4. Since 4.1.1 the constructor logs a `warn` for a host whose id is not an
+   integer, or above 127 with `useClusterHashing` on, also an id it gave.
+   The id is kept as it is. A host gets one `warn` at most: the line about
+   a replaced `0` says it too. A negative id and an id that two hosts wrote
+   never get here: the settings schema refuses them (#71). Up to 4.3.2 they
+   were kept with a `warn` too. See [`hosts`](../configuration.md#hosts).
 
 After the pool array is built, the constructor instantiates
 `ServiceNames(this, config.current.serviceMetrics, logger)` and

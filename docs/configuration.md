@@ -336,7 +336,7 @@ One entry per Galera node. `host` is required. Every key of `defaultPoolSettings
 | key | type | notes |
 |---|---|---|
 | `host` | `string` | required, not empty |
-| `id` | `number` | assigned by the cluster when left out or `0`. A `0` stays `0` only on the first host without an id of its own, and only when no host has another id. When it is replaced, the cluster logs a `warn` with the host, the port and the id the node got. Use a whole number above `0` that no other host has, and at most 127 with `useClusterHashing`: the hashing database keeps the id in a signed `TINYINT`. Since 4.1.1 the cluster logs a `warn` for a host whose id is negative, not an integer, the id of another host too, or above 127 with `useClusterHashing`, and keeps the id as it is. That covers an id the cluster gave, which the line names as the id the host got. A host gets one `warn` at most: for a `0` it replaced with such an id, both are in one line |
+| `id` | `number` | assigned by the cluster when left out or `0`. A `0` stays `0` only on the first host without an id of its own, and only when no host has another id. When it is replaced, the cluster logs a `warn` with the host, the port and the id the node got. Use a whole number above `0` that no other host has, and at most 127 with `useClusterHashing`: the hashing database keeps the id in a signed `TINYINT`. `createPoolCluster` refuses a negative id, and an id that another host wrote too, each by the path of the host, such as `hosts[2].id` (#71). Up to 4.3.2 both were kept with a `warn`. `0` is no id, so two hosts may write it. Since 4.1.1 the cluster logs a `warn` for a host whose id is not an integer, or above 127 with `useClusterHashing`, and keeps the id as it is. That covers an id the cluster gave, which the line names as the id the host got. A host gets one `warn` at most: for a `0` it replaced with such an id, both are in one line |
 | `name` | `string` | `host:port` when left out |
 | `redisExpire` | `number` (s) | cache TTL for queries served by this node |
 | any `defaultPoolSettings` key but `timezone` | as above | overrides the default for this node. `healthCheck` is mixed key by key, see [above](#on-defaultpoolsettings-and-on-a-host). `timezone` is one per cluster: a host with it is refused, see [above](#timezone) |
@@ -422,7 +422,7 @@ Invalid mysql-dynamic-cluster settings:
   → at errorRetryCount
 ```
 
-The message names keys and types. It does not print the values you passed, so a password does not end up in a log.
+The message names keys and types. It does not print the values you passed, so a password does not end up in a log. The one exception is a host id that two hosts wrote, which the message names (#71).
 
 Adding an option means adding it to the schema in [src/configs/schema.ts](../src/configs/schema.ts) and to the matching interface in [src/types/](../src/types/). The hand-written `I*` interfaces are the public types. They are kept apart from the schema on purpose, so the shipped declarations never import zod and still compile for apps on an older TypeScript. `parseSettings` assigns the schema output to `IParsedSettings`. That fails the build when the interface has a required key the schema lacks, or types a key differently. It does not notice an optional key the schema lacks, nor a key that only the schema has, so add new keys to both.
 

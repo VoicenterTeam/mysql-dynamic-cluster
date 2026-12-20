@@ -147,15 +147,13 @@ export class GaleraCluster {
             )
         })
         // One warning per host at most (#71). The app that wrote 0 is told when the node got
-        // another id. An id that breaks a rule is kept as it is, and said in the same line
+        // another id. An id that breaks a rule is kept as it is, and said in the same line.
+        // A negative id and one that two hosts wrote never get here: the settings schema
+        // refuses them
         config.current.hosts.forEach((poolSettings, index) => {
             const id = poolSettings.id;
             const broken: string[] = [];
-            if (id < 0) broken.push('is negative');
             if (!Number.isInteger(id)) broken.push('is not an integer');
-            if (config.current.hosts.some(other => other !== poolSettings && other.id === id)) {
-                broken.push('is the id of another host too');
-            }
             // the hashing database keeps the id of a node in a signed TINYINT
             if (this._useClusterHashing && id > 127) {
                 broken.push('is above 127, the highest id cluster hashing takes');

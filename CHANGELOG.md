@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **`createPoolCluster` refuses a negative host id, and an id that two hosts wrote** (#71). Each is named by the path of the host, such as `hosts[2].id`. Up to 4.3.2 both were kept with a `warn`, and two nodes could share one id in events, in `nodes()`, in the pin of a service and in the hashing database. **A config that starts today with such an id stops starting**: give each host a whole number above `0` of its own, or leave `id` out. `0` and a host without an id are not affected, and no id that is taken today changes.
+
 ### Changed
 
 - **A health check that runs into its own time limit is recorded with `error.type` `MDC_CHECK_TIMEOUT`** (#210). On `mysql_dynamic_cluster.health_check.duration` it had `_OTHER`, the value for errors with no name, so a dashboard showed every node of a cluster that was out as `error _OTHER`. A dashboard or alert that filters on `_OTHER` for timeouts needs the new value. `_OTHER` stays for the other failures the package makes itself. The name is on the metric alone: `checkError` of the node stays empty for the timeout, and the error that `pool_check_failed` listeners get still has no `code`.

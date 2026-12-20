@@ -72,6 +72,77 @@ describe('host ids', () => {
     });
 });
 
+// createPoolCluster refuses them, each by the path of the host (#71)
+const NEGATIVE_REFUSED = 'Invalid host id: a negative id is refused. Leave id out, or use a ' +
+    'whole number above 0';
+const sharedWith = (first: number, id: number) =>
+    `Invalid host id: hosts[${first}] has the id ${id} too. Each host needs an id of its own`;
+const refusal = (message: string, path: string) => `✖ ${message}\n  → at ${path}`;
+const refusedWith = (hosts: object[]): string => {
+    try {
+        idsOf(hosts);
+    } catch (error) {
+        return String((error as Error).message);
+    }
+    return 'not refused';
+};
+
+describe('host ids that are refused', () => {
+    it.each([
+        ['a negative id', [{ id: -1 }, { id: 0 }], [refusal(NEGATIVE_REFUSED, 'hosts[0].id')]],
+        ['a negative id that is not an integer', [{ id: 3 }, { id: -0.5 }],
+            [refusal(NEGATIVE_REFUSED, 'hosts[1].id')]],
+        ['an id that two hosts wrote', [{ host: 'a', id: 2 }, { host: 'b', id: 2 }, { id: 0 }],
+            [refusal(sharedWith(0, 2), 'hosts[1].id')]],
+        ['an id that three hosts wrote', [{ id: 7 }, {}, { id: 7 }, { id: 7 }],
+            [refusal(sharedWith(0, 7), 'hosts[2].id'), refusal(sharedWith(0, 7), 'hosts[3].id')]],
+        ['each problem of the list', [{ id: -1 }, { id: 5 }, { id: 5 }],
+            [refusal(NEGATIVE_REFUSED, 'hosts[0].id'), refusal(sharedWith(1, 5), 'hosts[2].id')]],
+        ['a negative id that two hosts wrote', [{ id: -2 }, { id: -2 }], [
+            refusal(NEGATIVE_REFUSED, 'hosts[0].id'), refusal(NEGATIVE_REFUSED, 'hosts[1].id'),
+            refusal(sharedWith(0, -2), 'hosts[1].id')]]
+    ])('%s', (_name, hosts, problems) => {
+        const message = refusedWith(hosts);
+        expect(message).toMatch(/^Invalid mysql-dynamic-cluster settings:\n/);
+        for (const problem of problems) expect(message).toContain(problem);
+        expect(message.split('✖').length - 1).toBe(problems.length);
+    });
+
+    // every problem in one Error, also beside a host whose other key is wrong
+    it('lists a shared id beside a port of the wrong type', () => {
+        const message = refusedWith([{ host: 'a', id: 2, port: 'x' }, { host: 'b', id: 2 }]);
+
+        expect(message).toContain('→ at hosts[0].port');
+        expect(message).toContain(refusal(sharedWith(0, 2), 'hosts[1].id'));
+    });
+
+    // the schema refuses them as numbers already: the id rule adds nothing of its own
+    it.each([
+        ['NaN', NaN], ['Infinity', Infinity], ['-Infinity', -Infinity]
+    ])('refuses two hosts with the id %s once each, as a wrong number', (_name, id) => {
+        const message = refusedWith([{ id }, { id }]);
+
+        expect(message).not.toContain('Invalid host id');
+        expect(message.split('✖').length - 1).toBe(2);
+    });
+
+    it('lists a negative id beside a host with no host', () => {
+        const message = refusedWith([{ host: undefined, id: 3 }, { id: -1 }]);
+
+        expect(message).toContain('→ at hosts[0].host');
+        expect(message).toContain(refusal(NEGATIVE_REFUSED, 'hosts[1].id'));
+    });
+
+    it.each([
+        ['two hosts with the id 0, which counts as not set', [{ id: 0 }, { id: 0 }], [0, 1]],
+        ['two hosts with the id undefined', [{ id: undefined }, { id: undefined }], [0, 1]],
+        ['ids of their own', [{ id: 1 }, { id: 2 }, {}], [1, 2, 3]],
+        ['the highest id the hashing database takes', [{ id: 127 }], [127]]
+    ])('takes %s', (_name, hosts, ids) => {
+        expect(idsOf(hosts)).toEqual(ids);
+    });
+});
+
 // The warnings about host ids, every one the app's logger got: one per host at most (#71)
 const idWarnings = (hosts: object[], useClusterHashing = false): string[] =>
     build(hosts, useClusterHashing).logger.warn.mock.calls.map(call => String(call[0]));
@@ -83,33 +154,25 @@ const got = (host: string, id: number, which: string) =>
 const zeroGot = (host: string, id: number, which?: string) =>
     `Host ${host} has id 0, which counts as not set: the node got the id ${id}`
     + (which ? `, which ${which}` : '');
-const NEGATIVE = 'is negative';
 const FRACTION = 'is not an integer';
-const SHARED = 'is the id of another host too';
 const ABOVE = 'is above 127, the highest id cluster hashing takes';
 
 describe('host ids that are kept, with a warning', () => {
     it.each([
-        ['a negative id', [{ id: -1 }, { id: 0 }], [-1, 0],
-            [uses('127.0.0.1:3306', -1, NEGATIVE)]],
         ['an id that is not an integer', [{ id: 1.5 }, { id: 3 }], [1.5, 3],
             [uses('127.0.0.1:3306', 1.5, FRACTION)]],
-        ['an id that two hosts have', [{ host: 'a', id: 2 }, { host: 'b', id: 2 }, { id: 0 }],
-            [2, 2, 3],
-            [uses('a:3306', 2, SHARED), uses('b:3306', 2, SHARED), zeroGot('127.0.0.1:3306', 3)]],
-        // the id 0 got the next id after -3, which is negative too: one line for that host
-        ['an id 0 replaced by a negative one', [{ id: -3 }, { id: 0 }], [-3, -2],
-            [uses('127.0.0.1:3306', -3, NEGATIVE), zeroGot('127.0.0.1:3306', -2, NEGATIVE)]],
         ['an id given after one that is not an integer', [{ id: 1.5 }, {}], [1.5, 2.5],
             [uses('127.0.0.1:3306', 1.5, FRACTION), got('127.0.0.1:3306', 2.5, FRACTION)]],
-        ['an id that breaks several rules, in one line', [{ id: -1.5 }, { id: -1.5, port: 3307 }],
-            [-1.5, -1.5], [
-                uses('127.0.0.1:3306', -1.5, `${NEGATIVE} and ${FRACTION} and ${SHARED}`),
-                uses('127.0.0.1:3307', -1.5, `${NEGATIVE} and ${FRACTION} and ${SHARED}`)
-            ]]
+        ['an id 0 replaced by one that is not an integer', [{ id: 0.5 }, { id: 0 }], [0.5, 1.5],
+            [uses('127.0.0.1:3306', 0.5, FRACTION), zeroGot('127.0.0.1:3306', 1.5, FRACTION)]]
     ])('warns once per host for %s, and keeps the ids', (_name, hosts, ids, warnings) => {
         expect(idsOf(hosts)).toEqual(ids);
         expect(idWarnings(hosts)).toEqual(warnings);
+    });
+
+    it('warns for an id that breaks two rules in one line', () => {
+        expect(idWarnings([{ id: 127.5 }], true))
+            .toEqual([uses('127.0.0.1:3306', 127.5, `${FRACTION} and ${ABOVE}`)]);
     });
 
     it.each([

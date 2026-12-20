@@ -160,9 +160,40 @@ const host = z.strictObject({
     host: z.string().min(1)
 });
 
+// Refuses a negative id and an id two hosts wrote, each by the path of the host (#71). They
+// were taken with a warning up to 4.3.2. 0 and a host without an id count as not set: the
+// cluster gives such a host an id above every id written, so the ids it gives are not
+// negative, and not shared below 2^53. It runs also when another key of a host is wrong, so
+// every problem is in one Error: a host may then be anything, and an id anything. An id
+// that is no finite number is refused as a number already
+const hosts = z.array(host).superRefine((list, ctx) => {
+    const firstWith = new Map<number, number>();
+    list.forEach((item: unknown, index) => {
+        const id = (item as { id?: unknown } | null)?.id;
+        if (typeof id !== 'number' || !Number.isFinite(id) || id === 0) return;
+        if (id < 0) {
+            ctx.addIssue({
+                code: 'custom', path: [index, 'id'],
+                message: 'Invalid host id: a negative id is refused. Leave id out, or use a ' +
+                    'whole number above 0'
+            });
+        }
+        const first = firstWith.get(id);
+        if (first === undefined) {
+            firstWith.set(id, index);
+        } else {
+            ctx.addIssue({
+                code: 'custom', path: [index, 'id'],
+                message: `Invalid host id: hosts[${first}] has the id ${id} too. Each host ` +
+                    'needs an id of its own'
+            });
+        }
+    });
+}, { when: payload => Array.isArray(payload.value) });
+
 export const settingsSchema = z.strictObject({
     clusterName: z.string().default('demo'),
-    hosts: z.array(host).default([]),
+    hosts: hosts.default([]),
     defaultPoolSettings: defaultPoolSettings.prefault({}),
     // retry count after a query error
     errorRetryCount: z.number().default(2),
