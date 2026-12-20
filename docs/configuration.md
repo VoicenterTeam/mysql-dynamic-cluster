@@ -318,6 +318,8 @@ Each named value goes through sql-escaper's `escape` (the function mysql2 export
 
 **The escaping needs a server without `NO_BACKSLASH_ESCAPES`**, as for array values. On a connection whose server reports that mode, `query()` refuses values in the text with `MDC_UNSAFE_SQL_MODE`. `cluster.execute()` sends them bound by the server instead, with no escaping, see [subsystems/cluster.md](subsystems/cluster.md#execute-and-bound-values).
 
+**The escaping needs the session to read its text in the charset mysql2 sends it in**, when either is `big5`, `cp932`, `gbk`, `sjis` or `gb18030` (#48). Where the two differ, `query()` refuses values in the text with `MDC_UNSAFE_CHARSET`, `sent: false`, and tries no other node. Use `cluster.execute()` there too. A default MySQL 8 setup whose app runs no `SET NAMES` is not affected. See [subsystems/cluster.md](subsystems/cluster.md#values-in-the-text-under-no_backslash_escapes).
+
 ### Upgrading from 3.2.2
 
 3.2.2 sent named values as text. Before a service moves to 4.0.0:

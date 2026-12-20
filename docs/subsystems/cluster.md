@@ -473,7 +473,7 @@ an aborted signal and an error the app's values throw carry no `sent`, and
 
 **What a cut-off node costs a query.** The probes of one node run one
 after another, and the `timeout` of the query does not cover the borrow:
-it bounds the `USE`, the `DO 0` and the statement (the reset has
+it bounds the `USE`, the session probe and the statement (the reset has
 `resetTimeout`), not the probes or the login of a new connection. A
 node whose idle connections all go unanswered costs one `probeTimeout`
 per idle connection, then
@@ -499,6 +499,7 @@ Only the `signal` option bounds the whole call.
 | --- | --- |
 | errno 1045, 1698, 1044, 3118, 3955 or 1130, a refused login | no, although `sent` is `false` |
 | `MDC_UNSAFE_SQL_MODE`, values in the text under `NO_BACKSLASH_ESCAPES` | no, although `sent` is `false` |
+| `MDC_UNSAFE_CHARSET`, values in the text where the session reads its text in another multi-byte charset than mysql2 sends (#48) | no, although `sent` is `false` |
 | `MDC_PACKETS_OUT_OF_ORDER`, a reply whose packets came with a wrong sequence number (#94) | no: a defect of the client or the server, which another node would meet again |
 | `MDC_NODE_DOWN`, the node went down while the request waited for a connection (#98) | yes: `sent` is `false`. The attempt ends in the step `queue`, and the next node starts with `queue` |
 | any other error with `sent: false` | yes |
@@ -565,7 +566,7 @@ the list twice.
 An error the server answered with has `sql`, the statement mysql2 sent.
 For `query()` with values that is the text with the values `_formatSQL`
 wrote into it. For `execute()` it is the text with its `?` only, since
-the values go bound. When the server refuses the `DO 0` or the `USE` the
+the values go bound. When the server refuses the probe or the `USE` the
 pool sends before the statement, `sql` is that text. A lost connection
 or a timeout has no `sql`. An app that logs or ships the error whole
 ships those values too, so it should drop `sql` first. The package keeps
@@ -682,7 +683,7 @@ The package exports `IQueryTiming` and `QueryStep` as types:
 | --- | --- |
 | `queue` | while it waited for a connection of the pool: in mysql2's queue, or while a new connection opened |
 | `probe` | during the ping of an idle connection |
-| `prepare` | during the reset, the `USE` or the `DO 0` before the statement, or with the `MDC_UNSAFE_SQL_MODE` refusal |
+| `prepare` | during the reset, the `USE` or the probe before the statement, or with the `MDC_UNSAFE_SQL_MODE` or `MDC_UNSAFE_CHARSET` refusal |
 | `statement` | after the statement went to the connection. A call that resolved has this step too. When mysql2 throws at the send, before it wrote anything, the attempt keeps the step it had, `prepare` |
 
 The wait for a connection runs from the request to mysql2 until the
@@ -744,7 +745,7 @@ It is called synchronously, from inside the code that enters the step:
 | --- | --- |
 | `queue` | as the borrow asks mysql2 for a connection, at each request: the first one of the attempt, and the one after a failed probe too |
 | `probe` | as the borrow starts the probe of an idle connection |
-| `prepare` | as the borrow starts the reset, the `USE` or the `DO 0` before the statement. Every attempt that got its connection enters it, also one whose connection needs none of them |
+| `prepare` | as the borrow starts the reset, the `USE` or the probe before the statement. Every attempt that got its connection enters it, also one whose connection needs none of them |
 | `statement` | right after mysql2's `query()` or `execute()` returned: the statement was handed to the connection and counts as sent. When mysql2 throws there, it is not called |
 
 It is called only when the step or the node differs from its last call in
@@ -877,14 +878,27 @@ header. `SessionState` keeps the bit of the last header on each connection,
 see [pool.md](./pool.md#the-session-of-a-connection).
 
 A `query()` that wrote values into its text takes its connection and gets
-it ready as any other, with a `DO 0` when the mode of the connection is
-unknown, see below. If the state of that connection says
+it ready as any other, with a probe when the mode or the charset of the
+connection is unknown, see below. If the state of that connection says
 `NO_BACKSLASH_ESCAPES`, `Pool.query` rejects before the statement is sent,
 with an `Error` whose `code` is `MDC_UNSAFE_SQL_MODE` and whose message
 names the mode and `execute()`. Always: there is no setting.
 
+The charset has a refusal of its own (#48). mysql2 escapes a value the
+same way in any charset, and sends the text in the charset of its login or
+the one session tracking last reported. The server reads the text in the
+`character_set_client` of the session. When the two differ and either is
+`big5`, `cp932`, `gbk`, `sjis` or `gb18030`, the escaping of mysql2 does
+not protect a value written into the text there. `Pool.query` then rejects
+before the statement is sent, with `code` `MDC_UNSAFE_CHARSET`. The setups
+that get there are in the [CHANGELOG](../../CHANGELOG.md). A default
+MySQL 8 setup whose app runs no `SET NAMES` is not one of them.
+
 - The error has `sent: false` and `nodeId`. Step 8 tries no other node:
-  another node can have the same mode, and the fix is the caller's.
+  another node can have the same mode, and the fix is the caller's. The
+  same holds for `MDC_UNSAFE_CHARSET`: `mayTryNextNode()` in
+  `QueryRetry.ts` stops on both codes. The fix is `execute()`, whose
+  values the server binds, so it is never refused for either.
 - The connection goes back to the pool as it is: no reset, not destroyed.
   Passive health is not told.
 - `execute`, and a `query()` without values, run as before.
@@ -896,25 +910,58 @@ names the mode and `execute()`. Always: there is no setting.
   `SP_NodeServiceUpdate`, `SP_NodeInsert` and the `information_schema`
   checks of `_upgradeInPlace()`. So a server with the mode does not stop
   them. Its statements without values still go through `query()`.
-- **A connection learns the mode only from an OK header**: the reply to a
-  `SET`, an `INSERT`, an `UPDATE`, a `USE` (the one the pool sends too), a
-  `CALL` or a `DO`. Never from rows: mysql2 reads the status flags of the
-  end of the rows for itself and does not pass them on. The pool does not
-  read the status flags of the server greeting either, and mysql2 does not
-  show the header of the reply to a reset. So the mode is unknown on a new
-  connection, after every reset, and on a connection that only returned
-  rows.
-- **`DO 0` when the mode is unknown.** For a `query()` with values in its
-  text on such a connection, the prepare step of the borrow sends one
-  `DO 0` after the reset and the `USE`, and its header sets the mode
-  before the guard reads it. `DO 0` has the `timeout` of the query and is
-  watched as the `USE` is: packets out of order and the signal end it, an
-  error or a timeout fails the call with `sent: false` (step 8 may try the
-  next node), and a timeout destroys the connection. The cost is one
-  `DO 0` per connection and per reset, only for calls that write values
-  into the text: `execute`, a `query()` without values,
-  `multiStatementQuery()` and the health check never send it. Under the
-  mode `execute()` is the only safe way to send values.
+- **A connection learns the mode from an OK header or from the probe**:
+  the reply to a `SET`, an `INSERT`, an `UPDATE`, a `USE` (the one the
+  pool sends too), a `CALL` or a `DO` has the bit. Rows do not: mysql2
+  reads the status flags of the end of the rows for itself and does not
+  pass them on. The pool does not read the status flags of the server
+  greeting either, and mysql2 does not show the header of the reply to a
+  reset. So the mode is unknown on a new connection, after every reset,
+  and on a connection that only returned rows, until a header or the
+  probe tells it.
+- **The probe when the mode or the charset is unknown.** For a `query()`
+  with values in its text, the prepare step of the borrow sends
+  `SESSION_PROBE` after the reset and the `USE` when
+  `SessionState.mustAsk()` says so (#48):
+  `SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS charset, @@SESSION.autocommit AS autocommit`.
+  It replaces the `DO 0` that earlier releases sent for the mode. The reply
+  is a row, and the pool reads three things from it. The `sql_mode` sets
+  the `NO_BACKSLASH_ESCAPES` state, as the bit of a header does. The
+  `charset` is kept. An `autocommit` of `0` marks the connection dirty,
+  the role the header of `DO 0` had for the dirty rule.
+- **When the probe runs.** Values in the text, and the `sql_mode` or the
+  charset unknown. Not when the `sql_mode` is already known to have
+  `NO_BACKSLASH_ESCAPES`, since the call is refused anyway. No header tells
+  the charset. It is unknown on a new connection, after every reset and
+  after an error reply, and after every reply on a session that does not
+  track `character_set_client`, as the probe reads from
+  `session_track_system_variables`. So a connection whose `sql_mode` a
+  header told still gets the probe once per connection and per reset, and
+  before every `query()` with values on such a session.
+- **The rule for the charset.** The probe has the `timeout` of the query
+  and is watched as the `USE` is: packets out of order and the signal end
+  it, an error or a timeout fails the call with `sent: false` (step 8 may
+  try the next node), and a timeout destroys the connection. Then
+  `SessionState.unsafeCharset()` compares the charset of the session with
+  the one mysql2 sends in. mysql2 sends in the charset of its login, or the
+  one session tracking last reported, and a header that reports it sets
+  the charset of the session too. A reset gives the session the defaults
+  of the server, and puts the charset number of the login back on the
+  connection, since mysql2 keeps the last one. On a default MySQL 8 both
+  are utf8mb4. On a server whose default charset is one of the five below,
+  a connection refuses values in the text after its first reset. The call is
+  refused with `MDC_UNSAFE_CHARSET` when the two differ and either is
+  `big5`, `cp932`, `gbk`, `sjis` or `gb18030`. `query()` refuses only a
+  state it knows to be unsafe, so a charset the probe could not read lets
+  the call through, as an unknown mode did before.
+- **What the probe costs and misses.** One probe per connection and per
+  reset, or per `query()` with values on a session that does not track
+  `character_set_client`, only for calls that write values into the text:
+  `execute`, a `query()` without values, `multiStatementQuery()` and the
+  health check never send it. An app that turns session tracking off after
+  the probe, then sends `SET NAMES`, goes unseen until the next reset or
+  error reply. Under either refusal `execute()` is the only safe way to
+  send values.
 - The bit of each later OK header is read again: one without it lets
   values through again. A reply of rows leaves the state as it was.
 
@@ -974,8 +1021,8 @@ itself at `debug`.
 
 - **The borrow.** `_borrow.take({ signal, target }, borrowed, timing)` with
   `target` `{ database, timeout }`. Since 4.3.1-rc.5 (#202) it asks no
-  `sql_mode`: most `fn` never write values into their text, and the `DO 0`
-  cost every call a round trip. No step of the borrow may run between the
+  `sql_mode` or charset: most `fn` never write values into their text, and
+  the probe would cost every call a round trip. No step of the borrow may run between the
   statements of `fn`, since a reset there would wipe its user variables or an
   open transaction. An error of the borrow is recorded, gets `sent: false` and
   rejects. An abort that lands as the borrow resolves gives the unused
@@ -989,13 +1036,15 @@ itself at `debug`.
   through the list of errors the statements made, so `fn` rethrowing it counts
   as an error of `fn`'s own, as `query()` throws it untouched. When the values
   changed the text it refuses with `MDC_UNSAFE_SQL_MODE` while another
-  statement is out, since that one can change the `sql_mode` first. A refusal
-  gets `sent: false` and `nodeId` and is never sent. When
-  `_session.sqlModeKnown(conn)` is false, such a query starts `askSqlMode()`
-  and waits for it, see the next item. Then `go()`: a closed connection fails
+  statement is out, since that one can change the `sql_mode` or the charset
+  first. A refusal gets `sent: false` and `nodeId` and is never sent. When
+  `_session.mustAsk(conn)` is true, such a query starts `askSession()` and
+  waits for it, see the next item. Then `go()`: a closed connection fails
   it, a query with values in the text is refused with `MDC_UNSAFE_SQL_MODE`
   when `_session.noBackslashEscapes(conn)` is true or the mode is still
-  unknown, which the holding above never lets happen, else
+  unknown, and with `MDC_UNSAFE_CHARSET` when `_session.unsafeCharset(conn)`
+  is true or the charset is still unknown (#48). Neither unknown case
+  happens after the holding above, unless the probe row did not tell. Else
   `_session.send()` with the per-statement `timeout`, `conn.query({ sql })` or,
   after `_session.executed()`, `conn.execute({ sql, values })` with
   `_boundTimedOut`. `outcome.sent` is true from the first send, and back to
@@ -1004,17 +1053,20 @@ itself at `debug`.
   `_session.used(conn)` marks the session dirty. Its database stays: the reset
   keeps it, and the 0x4000 rule of `observe()` sees a `USE` of `fn` as it sees
   one of `query()` (#202).
-- **`askSqlMode()`.** `DO 0` through `_session.send()` with the
+- **`askSession()`.** Before (#48) it was `askSqlMode()` and sent `DO 0`.
+  It sends `SESSION_PROBE` through `_session.send()` with the
   per-statement `timeout`, out on the connection as a statement is, so an
-  abort, the end of `fn` and a drop fail it. While it is out, `held` keeps the
+  abort, the end of `fn` and a drop fail it. Its reply goes through
+  `_session.learn()`, and a state the probe did not tell is still refused.
+  While it is out, `held` keeps the
   statements `fn` sends, the query that asked first, and they go through
   `go()` in call order once it is answered: a query with values in the text
-  is refused at the call already, since the `DO 0` is out. Not a statement of
+  is refused at the call already, since the probe is out. Not a statement of
   `fn`: `sentCount` and `outcome.sent` stay, and its error gets `sent: false`.
   For the 1047 rule it is the first statement when `sentCount` is 0. A failed
-  `DO 0` rejects the query that asked with its error; the held statements go
+  probe rejects the query that asked with its error; the held statements go
   on, or fail with the error of the closed connection when it took none any
-  more. An abort, the end of `fn` and packets out of order fail the `DO 0`
+  more. An abort, the end of `fn` and packets out of order fail the probe
   itself: the query that asked was never sent, so it gets that error of the
   closed connection too, `sent: false`, as the held statements do.
 - **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,

@@ -9,7 +9,8 @@ import Redis from '../../src/Redis/Redis';
 // 'execute <values as JSON>', 'reset' and 'close <statement id>'. It keeps the sql_mode of
 // each session and sets bit 512 of the status flags of every OK header while
 // NO_BACKSLASH_ESCAPES is on, as MySQL does. A USE gets bit 0x4000, session state changed, as
-// from a server that tracks the schema
+// from a server that tracks the schema. It keeps the charset of each session too, and answers
+// the SELECT of the pool that reads the session with one row
 const COM_CHANGE_USER = 0x11;
 const COM_STMT_CLOSE = 0x19;
 const COM_RESET_CONNECTION = 0x1f;
@@ -57,8 +58,13 @@ const FAIL = 'UPDATE t SET b = 1';
 // answered with rows, which carry no OK header: the sql_mode stays unknown
 const ROWS = 'SELECT a FROM t';
 const ROWS_OF = 'SELECT a FROM t WHERE a = ?';
-// what the pool sends to read the sql_mode of a session it does not know
-const DO_0 = 'DO 0';
+// what the pool sends to read the session of a connection it does not know (#48)
+const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS ' +
+    'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
+    'AS tracked';
+// the number mysql2 has for the charset gbk, and so for the encoding it sends its text in
+const GBK = 28;
+const NAMES_GBK = 'SET NAMES gbk';
 
 // The reply to a prepare: the id of the statement, no columns and no parameters. mysql2 sends
 // the values it was given, whatever count of parameters the reply says. In the shape
@@ -85,15 +91,17 @@ type Mode =
     | 'refuses the prepare'
     // answers a prepare with 1047, as a Galera node outside the primary component does
     | 'is not ready for the prepare'
-    | 'ignores DO 0'
-    // answers DO 0 with 1047
-    | 'is not ready for DO 0';
+    | 'ignores the probe'
+    // answers the probe with 1047
+    | 'is not ready for the probe';
 
 interface INode {
     port: number,
     become: (next: Mode) => void,
     // closes the listening socket: a new connection is refused, the open ones stay
     stop: () => void,
+    // the charset a new session and a reset start with from now on
+    charset: (next: string) => void,
     // what the connections of the pool got, in order. The check connection is left out
     app: () => string[],
     logins: () => number,
@@ -102,8 +110,11 @@ interface INode {
 }
 
 // `serverMode`: the sql_mode of the server has NO_BACKSLASH_ESCAPES, so every session starts
-// with it and a reset brings it back
-const listen = async (connections = 1, serverMode = false): Promise<INode> => {
+// with it and a reset brings it back. `serverCharset`: the charset the server reads the text
+// of a session in, also after a reset
+const listen = async (
+    connections = 1, serverMode = false, serverCharset = 'utf8mb4'
+): Promise<INode> => {
     const server: any = (mysql as any).createServer();
     const sockets: any[] = [];
     const got: { id: number, what: string }[] = [];
@@ -121,8 +132,8 @@ const listen = async (connections = 1, serverMode = false): Promise<INode> => {
     });
     server.on('connection', (connection: any) => {
         const id = sockets.push(connection);
-        // the sql_mode of this session, as a server keeps it
-        const session = { noBackslashEscapes: serverMode };
+        // the sql_mode and the charset of this session, as a server keeps them
+        const session = { noBackslashEscapes: serverMode, charset: serverCharset };
         const ok = (affectedRows = 0, changed = 0) => {
             const mode = session.noBackslashEscapes ? NO_BACKSLASH_ESCAPES : 0;
             connection.sequenceId = 1;
@@ -157,8 +168,9 @@ const listen = async (connections = 1, serverMode = false): Promise<INode> => {
             }
             if (code !== COM_RESET_CONNECTION) return;
             got.push({ id, what: 'reset' });
-            // a reset brings back the sql_mode of the server
+            // a reset brings back the sql_mode and the charset of the server
             session.noBackslashEscapes = serverMode;
+            session.charset = serverCharset;
             ok();
         });
         const answer = (sql: string) => {
@@ -170,16 +182,25 @@ const listen = async (connections = 1, serverMode = false): Promise<INode> => {
                 return connection.writeTextResult(status(connections), columns);
             }
             if (sql === FAIL) return refuse(1213, 'Deadlock found');
-            if (sql === DO_0 && mode === 'ignores DO 0') return;
-            if (sql === DO_0 && mode === 'is not ready for DO 0') {
+            if (sql === PROBE && mode === 'ignores the probe') return;
+            if (sql === PROBE && mode === 'is not ready for the probe') {
                 return refuse(1047, 'WSREP not ready');
             }
             if (sql.startsWith(ROWS)) {
                 return connection.writeTextResult([{ a: '1' }], [column('a')]);
             }
+            if (sql === PROBE) {
+                const row = {
+                    sql_mode: session.noBackslashEscapes ? 'NO_BACKSLASH_ESCAPES' : '',
+                    charset: session.charset,
+                    autocommit: '1'
+                };
+                return connection.writeTextResult([row], Object.keys(row).map(column));
+            }
             if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
             if (sql === NBE_ON) session.noBackslashEscapes = true;
             if (sql === NBE_OFF) session.noBackslashEscapes = false;
+            if (sql === NAMES_GBK) session.charset = 'gbk';
             ok();
         };
         connection.on('query', answer);
@@ -206,6 +227,7 @@ const listen = async (connections = 1, serverMode = false): Promise<INode> => {
         port: (server._server.address() as AddressInfo).port,
         become: (next: Mode) => { mode = next; },
         stop,
+        charset: (next: string) => { serverCharset = next; },
         app: () => got.filter(entry => !checks.has(entry.id)).map(entry => entry.what),
         logins: () => seen.logins,
         closed: () => seen.closed
@@ -281,8 +303,8 @@ describe('query() without execute', () => {
 
         await cluster.query(SELECT, ['x']);
 
-        // DO 0 first: the sql_mode of a new connection is unknown
-        expect(node.app()).toEqual([DO_0, "SELECT 'x' AS v"]);
+        // the probe first: the session of a new connection is unknown
+        expect(node.app()).toEqual([PROBE, "SELECT 'x' AS v"]);
     });
 });
 
@@ -587,10 +609,11 @@ describe('a connection whose last header has bit 512, NO_BACKSLASH_ESCAPES', () 
 
         await cluster.query(SELECT, ['x']);
 
-        expect(node.app()).toEqual([NBE_ON, NBE_OFF, "SELECT 'x' AS v"]);
+        // the probe for the charset, which no header tells (#48)
+        expect(node.app()).toEqual([NBE_ON, NBE_OFF, PROBE, "SELECT 'x' AS v"]);
     });
 
-    it('is unknown after a reset: DO 0 reads the mode of the server again', async () => {
+    it('is unknown after a reset: the probe reads the mode of the server again', async () => {
         const node = await listen();
         const cluster = await clusterOf(node);
         await cluster.query(NBE_ON);
@@ -598,12 +621,12 @@ describe('a connection whose last header has bit 512, NO_BACKSLASH_ESCAPES', () 
 
         await cluster.query(SELECT, ['x']);
 
-        expect(node.app()).toEqual([NBE_ON, FAIL, 'reset', DO_0, "SELECT 'x' AS v"]);
+        expect(node.app()).toEqual([NBE_ON, FAIL, 'reset', PROBE, "SELECT 'x' AS v"]);
     });
 });
 
 describe('a connection whose sql_mode the pool does not know', () => {
-    it('a server with NO_BACKSLASH_ESCAPES, a connection that only returned rows: DO 0, ' +
+    it('a server with NO_BACKSLASH_ESCAPES, a connection that only returned rows: the probe, ' +
         'then the query() with values is refused', async () => {
         const node = await listen(1, true);
         const cluster = await clusterOf(node);
@@ -612,11 +635,13 @@ describe('a connection whose sql_mode the pool does not know', () => {
         const { error } = await settle(cluster.query(SELECT, ['x']));
 
         expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_SQL_MODE', false]);
-        expect(node.app()).toEqual([ROWS, DO_0]);
+        expect(node.app()).toEqual([ROWS, PROBE]);
     });
 
-    // #186: no USE for a statement with no database on a pool with none, and DO 0 all the same
-    it('on a pool with no database: DO 0 all the same, then the query() with values is refused',
+    // #186: no USE for a statement with no database on a pool with none, and the probe all the
+    // same
+    it('on a pool with no database: the probe all the same, then the query() with values is ' +
+        'refused',
         async () => {
             const node = await listen(1, true);
             const cluster = await clusterWith({ database: '' }, node);
@@ -625,10 +650,10 @@ describe('a connection whose sql_mode the pool does not know', () => {
             const { error } = await settle(cluster.query(SELECT, ['x']));
 
             expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_SQL_MODE', false]);
-            expect(node.app()).toEqual([ROWS, DO_0]);
+            expect(node.app()).toEqual([ROWS, PROBE]);
         });
 
-    it('a server without it: one DO 0, then the statement, and none on the next call',
+    it('a server without it: one probe, then the statement, and none on the next call',
         async () => {
             const node = await listen();
             const cluster = await clusterOf(node);
@@ -637,11 +662,11 @@ describe('a connection whose sql_mode the pool does not know', () => {
             await cluster.query(ROWS_OF, ['y']);
 
             expect(node.app()).toEqual([
-                DO_0, "SELECT a FROM t WHERE a = 'x'", "SELECT a FROM t WHERE a = 'y'"
+                PROBE, "SELECT a FROM t WHERE a = 'x'", "SELECT a FROM t WHERE a = 'y'"
             ]);
         });
 
-    it('sends DO 0 again after a reset, and refuses when the server has the mode',
+    it('sends the probe again after a reset, and refuses when the server has the mode',
         async () => {
             const node = await listen(1, true);
             const cluster = await clusterOf(node);
@@ -652,7 +677,7 @@ describe('a connection whose sql_mode the pool does not know', () => {
             const { error } = await settle(cluster.query(SELECT, ['x']));
 
             expect(error.code).toBe('MDC_UNSAFE_SQL_MODE');
-            expect(node.app()).toEqual([DO_0, FAIL, 'reset', DO_0]);
+            expect(node.app()).toEqual([PROBE, FAIL, 'reset', PROBE]);
         });
 
     it('sends none for execute() or a query() that writes no value into the text',
@@ -670,11 +695,11 @@ describe('a connection whose sql_mode the pool does not know', () => {
             ]);
         });
 
-    it('a DO 0 that gets no answer: bounded by the timeout of the query, sent false, the ' +
+    it('a probe that gets no answer: bounded by the timeout of the query, sent false, the ' +
         'connection destroyed', async () => {
         const node = await listen();
         const cluster = await clusterOf(node);
-        node.become('ignores DO 0');
+        node.become('ignores the probe');
         const closed = node.closed();
 
         const ended = await within(3000, cluster.query(SELECT, ['x'], { timeout: 200 }));
@@ -682,21 +707,109 @@ describe('a connection whose sql_mode the pool does not know', () => {
         expect(ended).not.toBe('still waiting');
         const { error } = ended as { error: any };
         expect([error.code, error.sent]).toEqual(['PROTOCOL_SEQUENCE_TIMEOUT', false]);
-        expect(node.app()).toEqual([DO_0]);
+        expect(node.app()).toEqual([PROBE]);
         await until(() => node.closed() > closed);
         expect(node.closed()).toBe(closed + 1);
     });
 
-    it('a DO 0 the node answers with 1047: sent false, the next node runs the query',
+    it('a probe the node answers with 1047: sent false, the next node runs the query',
         async () => {
             const { cluster, n1, n2 } = await twoNodes();
-            n1.become('is not ready for DO 0');
+            n1.become('is not ready for the probe');
 
             await cluster.query(SELECT, ['x'], { maxRetry: 2 });
 
-            expect(n1.app()).toEqual([DO_0]);
-            expect(n2.app()).toEqual([DO_0, "SELECT 'x' AS v"]);
+            expect(n1.app()).toEqual([PROBE]);
+            expect(n2.app()).toEqual([PROBE, "SELECT 'x' AS v"]);
         });
+});
+
+describe('values in the text and the charset of the session (#48)', () => {
+    // mysql2 sends the text of the connections of node 1 in gbk, as after a SET NAMES gbk the
+    // session tracked
+    const sendGbk = (cluster: any) => {
+        cluster.pools[0]._pool.on('connection', (opened: any) => {
+            opened.config.charsetNumber = GBK;
+        });
+    };
+
+    it('a session that reads gbk while mysql2 sends utf8mb4: query() is refused, sent false, ' +
+        'and no other node is tried', async () => {
+        const [n1, n2] = [await listen(1, false, 'gbk'), await listen(9)];
+        const cluster = await clusterOf(n1, n2);
+
+        const { error } = await settle(cluster.query(SELECT, ['x'], { maxRetry: 2 }));
+
+        expect([error.code, error.sent, error.nodeId]).toEqual(['MDC_UNSAFE_CHARSET', false, 1]);
+        expect(error.message).toMatch(/execute\(\)/);
+        expect(n1.app()).toEqual([PROBE]);
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('the same session while mysql2 sends gbk: not refused', async () => {
+        const node = await listen(1, false, 'gbk');
+        const cluster = await clusterOf(node);
+        sendGbk(cluster);
+
+        await cluster.query(SELECT, ['x']);
+
+        expect(node.app()).toEqual([PROBE, "SELECT 'x' AS v"]);
+    });
+
+    it('a session that reads utf8mb4: not refused', async () => {
+        const node = await listen();
+        const cluster = await clusterOf(node);
+
+        await cluster.query(SELECT, ['x']);
+
+        expect(node.app()).toEqual([PROBE, "SELECT 'x' AS v"]);
+    });
+
+    it('execute() is never refused, and reads no session', async () => {
+        const node = await listen(1, false, 'gbk');
+        const cluster = await clusterOf(node);
+
+        await cluster.execute(SELECT, ['x']);
+        await cluster.query(SELECT, ['y'], { execute: true });
+
+        expect(node.app()).toEqual(['prepare ' + SELECT, 'execute ["x"]', 'execute ["y"]']);
+    });
+
+    // A reset gives the session the defaults of the server, here the charset of the login.
+    // mysql2 keeps sending in the one session tracking reported, so the pool puts the number
+    // of the login back
+    it('after a tracked SET NAMES gbk and a reset, mysql2 sends in the charset of the login ' +
+        'again, and values go', async () => {
+        const node = await listen();
+        const cluster = await clusterOf(node);
+        let pooled: any;
+        cluster.pools[0]._pool.on('connection', (opened: any) => { pooled = opened; });
+        await cluster.query(NAMES_GBK);
+        const login = pooled.config.charsetNumber;
+        // what mysql2 does when the header of the SET NAMES tracks character_set_client
+        pooled.config.charsetNumber = GBK;
+        await cluster.query(SELECT, ['x']);
+        await settle(cluster.query(FAIL));
+
+        const { error } = await settle(cluster.query(SELECT, ['y']));
+
+        expect([error, pooled.config.charsetNumber]).toEqual([undefined, login]);
+        expect(node.app()).toEqual(
+            [NAMES_GBK, PROBE, "SELECT 'x' AS v", FAIL, 'reset', PROBE, "SELECT 'y' AS v"]);
+    });
+
+    it('the charset is read again after a reset', async () => {
+        const node = await listen();
+        const cluster = await clusterOf(node);
+        await cluster.query(SELECT, ['x']);
+        node.charset('gbk');
+        await settle(cluster.query(FAIL));
+
+        const { error } = await settle(cluster.query(SELECT, ['y']));
+
+        expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_CHARSET', false]);
+        expect(node.app()).toEqual([PROBE, "SELECT 'x' AS v", FAIL, 'reset', PROBE]);
+    });
 });
 
 describe('Pool.query() called directly', () => {
@@ -726,7 +839,7 @@ describe('named values', () => {
 
         await cluster.query('SELECT :n AS v', { n: "a'b" });
 
-        expect(node.app()).toEqual([DO_0, "SELECT 'a\\'b' AS v"]);
+        expect(node.app()).toEqual([PROBE, "SELECT 'a\\'b' AS v"]);
     });
 });
 

@@ -22,7 +22,7 @@ import { IRedisData } from "../types/RedisInterfaces";
 import { IdleConnectionReaper, IIdlePing } from './IdleConnectionReaper';
 import { CheckConnection } from './CheckConnection';
 import { flagsForServer, IServerGreeting, IServerProbe, probeServer } from './ServerFlags';
-import { Reply, SessionState } from './SessionState';
+import { Reply, SESSION_PROBE, SessionState } from './SessionState';
 import { Borrow } from './Borrow';
 import { abortReason, isBroken, NOT_READY, timeoutError, whenAborted } from '../utils/Abort';
 import { LONGEST_TIMER } from '../configs/schema';
@@ -36,7 +36,9 @@ export interface IPoolCall {
     // the values the server binds, with the option `execute`. Not read without it
     values?: QueryValues,
     // the cluster wrote values into sql. The pool refuses to send such a statement on a
-    // connection with NO_BACKSLASH_ESCAPES: MDC_UNSAFE_SQL_MODE, `sent: false`
+    // connection with NO_BACKSLASH_ESCAPES, MDC_UNSAFE_SQL_MODE, or whose session reads its
+    // text in another charset than the one mysql2 sends, when either is one of the multi-byte
+    // charsets of SessionState.unsafeCharset(), MDC_UNSAFE_CHARSET (#48). Both `sent: false`
     valuesInText?: boolean,
     // false for the health check of a node without a block only: it draws the connection
     // with no probe, and a node that goes down does not fail its request that waits for a
@@ -536,7 +538,8 @@ export class Pool {
             };
 
             // The borrow takes the connection, probes it after idle, resets it when dirty,
-            // sends USE for another database and DO 0 when the guard below needs the sql_mode.
+            // sends USE for another database and reads the session when the guard below needs
+            // its sql_mode or charset.
             // An abort meanwhile is the borrow's as well
             const asked: IAbortOutcome = {};
             const { database, execute } = queryOptions;
@@ -550,11 +553,10 @@ export class Pool {
                 // packets out of order: the borrow has dropped the connection by now
                 this._borrow.watch(conn, error => fail(error, conn));
                 const bound = queryOptions.execute;
-                // values in the text, where the server reads a backslash as a character. The
-                // borrow made the sql_mode known for such a call
-                if (!bound && valuesInText && this._session.noBackslashEscapes(conn)) {
-                    return fail(Pool._unsafeSqlMode(), conn);
-                }
+                // values in the text, where the escaping does not hold. The borrow read the
+                // session for such a call
+                const refusal = !bound && valuesInText && this._valuesRefusal(conn, false);
+                if (refusal) return fail(refusal, conn);
 
                 this._logger.debug(`Query in pool by host ${this.host}`);
                 // from here on the statement can run on the server, whatever comes back
@@ -770,6 +772,50 @@ export class Pool {
             "not sent. Use execute() to send the values bound by the server");
         error.code = 'MDC_UNSAFE_SQL_MODE';
         return error;
+    }
+
+    /**
+     * The error of a query() whose values are in its text, on a connection whose session reads
+     * the text in another charset than the one mysql2 sends it in, either of them multi-byte as
+     * SessionState.unsafeCharset() says, or whose charset could not be read: the escaping of
+     * mysql2 does not protect a value there (#48)
+     * @param charset the charset of the session. Undefined: not known
+     * @param sent the charset mysql2 sends the text in
+     * @private
+     */
+    private static _unsafeCharset(charset?: string, sent?: string): Error {
+        const error: any = new Error((charset === undefined
+            ? "The character set of the session of this connection could not be read"
+            : "The session of this connection reads SQL text as " + charset + ", and mysql2 " +
+            "sends it as " + (sent ?? "another character set")) + ": values written into " +
+            "the SQL text are not safe, so the statement was not sent. Use execute() to send " +
+            "the values bound by the server");
+        error.code = 'MDC_UNSAFE_CHARSET';
+        return error;
+    }
+
+    /**
+     * Why a statement with values written into its text may not go on the connection, or
+     * undefined when it may: the sql_mode has NO_BACKSLASH_ESCAPES, or the session and mysql2
+     * differ in their charset as SessionState.unsafeCharset() says (#48). The borrow and
+     * askSession() of withConnection() read the session first, so only a probe whose row did
+     * not tell leaves either unknown
+     * @param unknownRefused an unknown sql_mode or charset counts as unsafe: for a statement of
+     * withConnection(). query() lets it through, as it did before
+     * @private
+     */
+    private _valuesRefusal(
+        conn: mysql.PoolConnection, unknownRefused: boolean
+    ): Error | undefined {
+        const modeUnknown = !this._session.sqlModeKnown(conn);
+        if (this._session.noBackslashEscapes(conn) || (unknownRefused && modeUnknown)) {
+            return Pool._unsafeSqlMode();
+        }
+        const charset = this._session.charset(conn);
+        if (this._session.unsafeCharset(conn) || (unknownRefused && charset === undefined)) {
+            return Pool._unsafeCharset(charset, this._session.sentCharset(conn));
+        }
+        return undefined;
     }
 
     /**
@@ -1080,10 +1126,11 @@ export class Pool {
     /**
      * One attempt of withConnection() of the cluster: take a connection as query() does, lend
      * it to fn as an ILentConnection, and give it back once fn settled. The borrow gets the
-     * connection on `database` and does not ask its sql_mode: a query() of fn with values in
-     * its text sends DO 0 first while the mode is unknown, and the statements fn sends while
-     * that is out wait behind it, in call order (#202). Between the statements of fn nothing
-     * else is sent, so the user variables and a transaction of fn stay until it settles.
+     * connection on `database` and does not read its session: a query() of fn with values in
+     * its text sends the probe of SessionState first while its sql_mode or charset is unknown,
+     * and the statements fn sends while that is out wait behind it, in call order (#202).
+     * Between the statements of fn nothing else is sent, so the user variables and a
+     * transaction of fn stay until it settles.
      * Each statement goes through SessionState.send() with `timeout`, and its reply through
      * observe(). Its error carries `nodeId`, and `sent`: true once it was handed to mysql2.
      * Passive health hears of it as of an error of query(). After the first statement the
@@ -1200,16 +1247,16 @@ export class Pool {
                     }
                 };
 
-                // The statements of fn that wait for the DO 0 of askSqlMode(), in call order:
-                // the query() that asked first. Undefined while no DO 0 is out
+                // The statements of fn that wait for the probe of askSession(), in call order:
+                // the query() that asked first. Undefined while no probe is out
                 let held: IHeldStatement[] | undefined;
-                // Ask the sql_mode with DO 0, whose header has the bit of NO_BACKSLASH_ESCAPES,
-                // then let the held statements go. Not a statement of fn: it is not counted as
-                // sent, and its error carries sent: false. As the first statement of fn for the
-                // 1047 rule. Out on the connection, so an abort, the end of fn and a drop fail
-                // it as they fail a statement: the held statements then fail as the
+                // Read the sql_mode and the charset of the session with the probe of
+                // SessionState, then let the held statements go. Not a statement of fn: it is
+                // not counted as sent, and its error carries sent: false. As the first statement
+                // of fn for the 1047 rule. Out on the connection, so an abort, the end of fn and
+                // a drop fail it as they fail a statement: the held statements then fail as the
                 // connection takes no more (#202)
-                const askSqlMode = () => {
+                const askSession = () => {
                     let done = false;
                     const release = (error?: unknown) => {
                         const waiting = held ?? [];
@@ -1234,12 +1281,12 @@ export class Pool {
                         if (done) return;
                         done = true;
                         out.delete(ask);
-                        this._session.observe(conn, error, result);
+                        this._session.learn(conn, error, result);
                         if (error) failedOnNode(error, sentCount === 0, false);
                         release(error ?? undefined);
                     };
                     try {
-                        const sendAsk = (sent: Reply) => conn.query({ sql: 'DO 0' }, sent);
+                        const sendAsk = (sent: Reply) => conn.query({ sql: SESSION_PROBE }, sent);
                         this._session.send(conn, timeout, sendAsk, onReply);
                     } catch (thrown) {
                         done = true;
@@ -1284,7 +1331,7 @@ export class Pool {
                             text = written.sql;
                             valuesInText = written.valuesInText;
                             // A statement still out can change the sql_mode before this one
-                            // runs. So can one held behind the DO 0 of askSqlMode(): the held
+                            // runs. So can one held behind the probe of askSession(): the held
                             // statements all go once it is answered, so this one would go out
                             // before they are. Not held back: a later one would overtake it
                             if (valuesInText && out.size > 0) {
@@ -1302,13 +1349,10 @@ export class Pool {
                             if (done) return;
                             // a held statement, once the connection takes no more
                             if (closed) return fails(closed());
-                            // Known by now, from a reply of fn or from askSqlMode(). An unknown
-                            // one is refused too, should a change ever let one through
-                            const unsafe = !this._session.sqlModeKnown(conn) ||
-                                this._session.noBackslashEscapes(conn);
-                            if (valuesInText && unsafe) {
-                                return fails(Pool._onNode(Pool._unsafeSqlMode(), this.id, false));
-                            }
+                            // Known by now, from a reply of fn or from askSession(). An unknown
+                            // one is refused too, should a probe not tell it
+                            const refusal = valuesInText && this._valuesRefusal(conn, true);
+                            if (refusal) return fails(Pool._onNode(refusal, this.id, false));
                             out.add(own);
                             // from here on the statement can run on the server
                             const order = ++sentCount;
@@ -1346,17 +1390,17 @@ export class Pool {
                         };
                         const own: IHeldStatement = { fail: fails, go };
                         entry = own;
-                        // behind a DO 0 that is out: it goes once that is answered
+                        // behind a probe that is out: it goes once that is answered
                         if (held) {
                             held.push(own);
                             return;
                         }
-                        // The sql_mode is unknown since the connection was opened or reset:
-                        // the borrow no longer asks it, as most fn never write values into
-                        // their text (#202)
-                        if (valuesInText && !this._session.sqlModeKnown(conn)) {
+                        // The sql_mode or the charset is unknown since the connection was
+                        // opened or reset: the borrow no longer reads them, as most fn never
+                        // write values into their text (#202)
+                        if (valuesInText && this._session.mustAsk(conn)) {
                             held = [own];
-                            return askSqlMode();
+                            return askSession();
                         }
                         go();
                     });
@@ -1370,7 +1414,7 @@ export class Pool {
                     stopAbort();
                     closed = () => this._lentClosed('its fn settled', false);
                     if (out.size > 0) {
-                        // the statements of fn: those held behind a DO 0 too, not the DO 0
+                        // the statements of fn: those held behind a probe too, not the probe
                         const waiting = [...out, ...(held ?? [])]
                             .filter(statement => statement.promise);
                         // fn did not wait for it: nobody may be left to handle its rejection
@@ -1415,7 +1459,7 @@ export class Pool {
             };
 
             const borrowed: IAbortOutcome = {};
-            // no DO 0: a query() of fn with values in its text asks the sql_mode, see askSqlMode()
+            // no probe: a query() of fn with values in its text reads the session, see askSession()
             const target = { database, timeout };
             this._borrow.take({ signal, target }, borrowed, timing).then(conn => {
                 // the signal aborted as the connection arrived: nobody used it
@@ -1452,15 +1496,15 @@ export class Pool {
 
     /**
      * The error of a statement of withConnection() with values in its text while another
-     * statement of fn is out: that one can change the sql_mode before mysql2 sends this one,
-     * so the check of NO_BACKSLASH_ESCAPES cannot hold. Code MDC_UNSAFE_SQL_MODE
+     * statement of fn is out: that one can change the sql_mode or the charset before mysql2
+     * sends this one, so the check of either cannot hold. Code MDC_UNSAFE_SQL_MODE
      * @private
      */
     private static _lentModeMayChange(): Error {
         const error: any = new Error("Another statement of fn is still out on the connection " +
-            "and could change the sql_mode before this one is sent: values written into the " +
-            "SQL text are not safe, so the statement was not sent. Await the statement before " +
-            "it, or use execute()");
+            "and could change the sql_mode or the character set before this one is sent: " +
+            "values written into the SQL text are not safe, so the statement was not sent. " +
+            "Await the statement before it, or use execute()");
         error.code = 'MDC_UNSAFE_SQL_MODE';
         return error;
     }
@@ -1489,7 +1533,7 @@ interface IOutStatement {
     promise?: Promise<unknown>
 }
 
-// A statement of the fn of withConnection() that waits for the DO 0 of askSqlMode(): go()
+// A statement of the fn of withConnection() that waits for the probe of askSession(): go()
 // sends it, or fails it when the connection takes no more by then
 interface IHeldStatement extends IOutStatement {
     go: () => void

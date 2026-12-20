@@ -89,11 +89,12 @@ const listen = async (answer: Answer): Promise<number> => {
                 const columns = [column('Variable_name'), column('Value')];
                 return connection.writeTextResult(STATUS, columns);
             }
-            // before it writes values into the text the pool reads the sql_mode of a session it
-            // does not know: an OK with autocommit and without NO_BACKSLASH_ESCAPES
-            if (sql === 'DO 0') {
+            // before it writes values into the text the pool reads the session of a connection
+            // it does not know: no NO_BACKSLASH_ESCAPES, utf8mb4 and autocommit (#48)
+            if (sql.startsWith('SELECT @@SESSION.sql_mode')) {
                 connection.sequenceId = 1;
-                return connection.writeOk({ serverStatus: 2 });
+                const row = { sql_mode: '', charset: 'utf8mb4', autocommit: '1' };
+                return connection.writeTextResult([row], Object.keys(row).map(column));
             }
             if (sql === APP_SQL) asked.push(port);
             if (answer === 'hangs up') return connection.stream.destroy();

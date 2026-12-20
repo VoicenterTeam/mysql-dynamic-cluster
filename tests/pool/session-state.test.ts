@@ -811,3 +811,195 @@ describe('send(): the time limit of a command', () => {
         expect(left).toEqual([]);
     });
 });
+
+// What SessionState makes of the row of its probe (#48), with no server: a connection that
+// answers its reset at once, and the charset number mysql2 sends its text in
+describe('the charset of a session, as the probe read it', () => {
+    const UTF8MB4 = 45;
+    const GBK = 28;
+    const state = () => new SessionState('test', 'd', RESET, 100, 1000);
+    const conn = (charsetNumber: number): any => ({
+        config: { charsetNumber },
+        reset: jest.fn((done: (error: any) => void) => done(null)),
+        destroy: jest.fn(), stream: { destroy: jest.fn() }
+    });
+    const row = (charset: string, autocommit = '1') => [{ sql_mode: '', charset, autocommit }];
+    const released = (states: SessionState, connection: any) => new Promise<string>(resolve =>
+        states.release(connection, false, () => resolve('put back'), () => resolve('gone')));
+
+    it.each([
+        ['gbk, mysql2 sends utf8mb4: unsafe', 'gbk', UTF8MB4, true],
+        ['utf8mb4, mysql2 sends gbk: unsafe', 'utf8mb4', GBK, true],
+        ['sjis, mysql2 sends utf8mb4: unsafe', 'sjis', UTF8MB4, true],
+        ['gbk, mysql2 sends gbk: safe', 'gbk', GBK, false],
+        ['GBK in capitals, mysql2 sends gbk: safe', 'GBK', GBK, false],
+        ['latin1, mysql2 sends utf8mb4: safe, neither is one of the five', 'latin1', UTF8MB4,
+            false],
+        ['utf8mb4, mysql2 sends utf8mb4: safe', 'utf8mb4', UTF8MB4, false]
+    ])('a session that reads %s', (_name, charset, sent, unsafe) => {
+        const states = state();
+        const connection = conn(sent);
+        states.learn(connection, undefined, row(charset));
+
+        expect(states.unsafeCharset(connection)).toBe(unsafe);
+    });
+
+    it('is unknown, and not unsafe, before the probe', () => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+
+        expect([states.charset(connection), states.unsafeCharset(connection)])
+            .toEqual([undefined, false]);
+    });
+
+    it('is unknown again after an error reply', () => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, row('gbk'));
+        states.observe(connection, new Error('failed'));
+
+        expect(states.charset(connection)).toBeUndefined();
+    });
+
+    it('is unknown again after a reset', async () => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, row('gbk'));
+        states.used(connection);
+
+        expect(await released(states, connection)).toBe('put back');
+        expect(connection.reset).toHaveBeenCalledTimes(1);
+        expect(states.charset(connection)).toBeUndefined();
+    });
+
+    it.each([
+        ['autocommit off: dirty, reset at its release', '0', 1],
+        ['autocommit on: clean, no reset', '1', 0]
+    ])('%s', async (_name, autocommit, resets) => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, row('utf8mb4', autocommit));
+
+        expect(await released(states, connection)).toBe('put back');
+        expect(connection.reset).toHaveBeenCalledTimes(resets);
+    });
+});
+
+// What the replies of the app tell of the charset, and the reset, after the probe (#48)
+describe('the charset of a session after the probe', () => {
+    const UTF8MB4 = 45;
+    const GBK = 28;
+    const state = () => new SessionState('test', 'd', RESET, 100, 1000);
+    const conn = (charsetNumber: number): any => ({
+        config: { charsetNumber },
+        reset: jest.fn((done: (error: any) => void) => done(null)),
+        destroy: jest.fn(), stream: { destroy: jest.fn() }
+    });
+    const probe = (charset: string, tracked: string) =>
+        [{ sql_mode: '', charset, autocommit: '1', tracked }];
+    // a header of mysql2: the class name is what SessionState goes by
+    class ResultSetHeader {
+        constructor(public serverStatus: number, public stateChanges?: object) {}
+    }
+    const ok = (charset?: string) => new ResultSetHeader(AUTOCOMMIT | SESSION_STATE_CHANGED,
+        charset ? { systemVariables: { character_set_client: charset } } : undefined);
+    const TRACKED = 'time_zone,autocommit,character_set_client,character_set_results';
+
+    it('takes the charset session tracking reports in a header', () => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, probe('utf8mb4', TRACKED));
+        // mysql2 reads the same header and sends in gbk from here on
+        connection.config.charsetNumber = GBK;
+        states.observe(connection, undefined, ok('gbk'));
+
+        expect([states.charset(connection), states.unsafeCharset(connection)])
+            .toEqual(['gbk', false]);
+    });
+
+    it.each([
+        ['no variable', ''],
+        ['others only', 'time_zone,autocommit']
+    ])('forgets the charset at the next reply when the session tracks %s', (_name, tracked) => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, probe('utf8mb4', tracked));
+        states.observe(connection, undefined, ok());
+
+        expect(states.charset(connection)).toBeUndefined();
+    });
+
+    it.each([
+        ['character_set_client', TRACKED],
+        ['every variable', '*']
+    ])('keeps the charset at the next reply when the session tracks %s', (_name, tracked) => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, probe('utf8mb4', tracked));
+        states.observe(connection, undefined, ok());
+
+        expect(states.charset(connection)).toBe('utf8mb4');
+    });
+
+    // the server can track it, but the connection did not ask for tracking, or the server
+    // does not offer it: no header will tell a SET NAMES
+    it.each([
+        ['mysql2 did not ask for session tracking', { clientFlags: 0 }],
+        ['the server does not offer it', { serverCapabilityFlags: 0 }]
+    ])('forgets the charset at the next reply when %s', (_name, flags) => {
+        const states = state();
+        const connection = Object.assign(conn(UTF8MB4), flags);
+        if ('clientFlags' in flags) connection.config.clientFlags = 0;
+        states.learn(connection, undefined, probe('utf8mb4', TRACKED));
+        states.observe(connection, undefined, ok());
+
+        expect(states.charset(connection)).toBeUndefined();
+    });
+
+    it('keeps it when both ask for and offer session tracking', () => {
+        const states = state();
+        const connection = Object.assign(conn(UTF8MB4), { serverCapabilityFlags: 0x800000 });
+        connection.config.clientFlags = 0x800000;
+        states.learn(connection, undefined, probe('utf8mb4', TRACKED));
+        states.observe(connection, undefined, ok());
+
+        expect(states.charset(connection)).toBe('utf8mb4');
+    });
+
+    it('puts back the charset mysql2 sends in at a reset, the one of the login', async () => {
+        const states = state();
+        const connection = conn(UTF8MB4);
+        states.learn(connection, undefined, probe('utf8mb4', TRACKED));
+        connection.config.charsetNumber = GBK;
+        states.observe(connection, undefined, ok('gbk'));
+        states.used(connection);
+
+        await new Promise(resolve => states.release(connection, false, () => resolve(0),
+            () => resolve(0)));
+
+        expect(connection.config.charsetNumber).toBe(UTF8MB4);
+    });
+});
+
+describe('the row of the probe, as mysql2 hands it over', () => {
+    const state = () => new SessionState('test', 'd', RESET, 100, 1000);
+    const conn = (charsetNumber: number): any => ({ config: { charsetNumber } });
+
+    // a column of a binary collation comes as a Buffer
+    it('reads the values of a row that come as Buffers', () => {
+        const states = state();
+        const connection = conn(45);
+        states.learn(connection, undefined, [{
+            sql_mode: Buffer.from('NO_BACKSLASH_ESCAPES'), charset: Buffer.from('gbk'),
+            autocommit: '1', tracked: Buffer.from('')
+        }]);
+
+        expect([states.noBackslashEscapes(connection), states.charset(connection)])
+            .toEqual([true, 'gbk']);
+    });
+
+    it('names the charset mysql2 sends the text in', () => {
+        expect([state().sentCharset(conn(45)), state().sentCharset(conn(28))])
+            .toEqual(['utf8', 'gbk']);
+    });
+});

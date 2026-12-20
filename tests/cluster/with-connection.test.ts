@@ -11,7 +11,10 @@ import Metrics from '../../src/metrics/Metrics';
 // server does, and writes down every command of a pooled connection: a text statement as it
 // is, 'prepare <sql>', 'execute <values as JSON>', 'reset' and 'close <statement id>'. It
 // keeps the sql_mode of each session and sets bit 512 of every OK header while
-// NO_BACKSLASH_ESCAPES is on, and bit 0x4000 on the reply to a USE, as MySQL does
+// NO_BACKSLASH_ESCAPES is on, and bit 0x4000 on the reply to a USE, as MySQL does. It keeps
+// the charset of each session too, which a SET NAMES changes with no word in the header, as
+// from a server that does not track it, and answers the SELECT of the pool that reads the
+// session with one row
 const COM_CHANGE_USER = 0x11;
 const COM_STMT_CLOSE = 0x19;
 const COM_RESET_CONNECTION = 0x1f;
@@ -77,8 +80,13 @@ const NBE_ON = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
 const NBE_THEN_FAIL = NBE_ON + '; SELECT nope';
 // what execute() of the cluster and of the lent connection refuse values with
 const UNBINDABLE = 'execute: values must be an array, with no undefined and no function in it';
-// what the pool sends to read the sql_mode of a session it does not know
-const DO_0 = 'DO 0';
+// what the pool sends to read the session of a connection it does not know (#48)
+const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS ' +
+    'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
+    'AS tracked';
+const NAMES_GBK = 'SET NAMES gbk';
+// a batch of MULTI_STATEMENTS that sets the charset, then fails
+const NAMES_THEN_FAIL = NAMES_GBK + '; SELECT nope';
 
 type Reply = { errno: number, sqlState: string, message: string };
 const NOT_READY: Reply = {
@@ -150,8 +158,9 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
     server.on('connection', (connection: any) => {
         const id = sockets.push(connection);
         // the session of this connection, as a server keeps it
-        let session: { vars: Record<string, string>, noBackslashEscapes: boolean } =
-            { vars: {}, noBackslashEscapes: serverMode };
+        let session: {
+            vars: Record<string, string>, noBackslashEscapes: boolean, charset: string
+        } = { vars: {}, noBackslashEscapes: serverMode, charset: 'utf8mb4' };
         const statements = new Map<number, string>();
         // the server class writes no SQL state of its own. A real server does
         let sqlState = 'HY000';
@@ -201,9 +210,19 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
             }
             if (code !== COM_RESET_CONNECTION) return;
             note(id, 'reset');
-            session = { vars: {}, noBackslashEscapes: serverMode };
+            session = { vars: {}, noBackslashEscapes: serverMode, charset: 'utf8mb4' };
             ok();
         });
+        // the row of the probe, from the session this connection keeps (#48)
+        const probeRow = () => {
+            const row = {
+                sql_mode: session.noBackslashEscapes ? 'NO_BACKSLASH_ESCAPES' : '',
+                charset: session.charset,
+                autocommit: '1'
+            };
+            connection.sequenceId = 1;
+            connection.writeTextResult([row], Object.keys(row).map(column));
+        };
         // what a test set for sql. True when it took care of the reply
         const behave = (sql: string): boolean => {
             const behavior = behaviors.get(sql);
@@ -220,7 +239,7 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
                 return true;
             }
             if ('after' in behavior) {
-                setTimeout(() => ok(1), behavior.after);
+                setTimeout(() => (sql === PROBE ? probeRow() : ok(1)), behavior.after);
                 return true;
             }
             writeError(behavior.replies);
@@ -237,7 +256,9 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
             note(id, sql);
             // also at the start of a batch whose reply a test makes an error
             if (sql.startsWith(NBE_ON)) session.noBackslashEscapes = true;
+            if (sql.startsWith(NAMES_GBK)) session.charset = 'gbk';
             if (behave(sql)) return;
+            if (sql === PROBE) return probeRow();
             if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
             if (sql === CALL) session.vars.n1 = 'out of ' + id;
             if (sql === READ) {
@@ -409,7 +430,7 @@ describe('one connection for every statement of fn', () => {
 
         await cluster.withConnection(callAndRead, { database: OTHER });
 
-        // the OK header of the USE tells the sql_mode: no DO 0
+        // the OK header of the USE tells the sql_mode: no probe
         expect(n1.app().slice(0, 3)).toEqual(['USE `other`', CALL, READ]);
     });
 
@@ -540,7 +561,7 @@ describe('the values of conn.query, written as query() writes them', () => {
         });
 
         expect(n1.app().slice(0, 3)).toEqual([
-            DO_0,
+            PROBE,
             "INSERT INTO t VALUES ('2025-12-31 18:30:00.000')",
             "INSERT INTO t VALUES ('2025-12-31 18:30:00.000', 'it\\'s')"
         ]);
@@ -591,7 +612,8 @@ describe('the values of conn.query, written as query() writes them', () => {
             await conn.query('INSERT INTO t VALUES (?)', ['v']);
         });
 
-        expect(n1.app().slice(0, 3)).toEqual([CALL, "INSERT INTO t VALUES ('v')"]);
+        // the header of the CALL told the sql_mode, not the charset: the probe reads it (#48)
+        expect(n1.app().slice(0, 3)).toEqual([CALL, PROBE, "INSERT INTO t VALUES ('v')"]);
     });
 
     it('values in the text while another statement is out: refused, the one out still ' +
@@ -649,13 +671,13 @@ describe('the values of conn.query, written as query() writes them', () => {
         expect([refused.code, refused.sent, refused.nodeId])
             .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, NBE_THEN_FAIL, DO_0, 'reset']);
+        expect(n1.app()).toEqual([CALL, NBE_THEN_FAIL, PROBE, 'reset']);
     });
 });
 
 describe('the sql_mode of the server', () => {
     it('NO_BACKSLASH_ESCAPES of every session: the first statement with values in the text ' +
-        'asks it with DO 0, and is refused', async () => {
+        'asks it with the probe, and is refused', async () => {
         const { cluster, n1 } = await twoNodes({}, true);
 
         const refused = await cluster.withConnection(async (conn: any) => {
@@ -664,7 +686,51 @@ describe('the sql_mode of the server', () => {
 
         expect([refused.code, refused.sent, refused.nodeId])
             .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
-        expect(n1.app()).toEqual([DO_0]);
+        expect(n1.app()).toEqual([PROBE]);
+    });
+});
+
+describe('the charset of the session (#48)', () => {
+    it('a session that reads gbk while mysql2 sends utf8mb4: values in the text are refused, ' +
+        'execute still runs, no other node', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        const fn = jest.fn(async (conn: any) => {
+            await conn.query(NAMES_GBK);
+            return [
+                await conn.query('SELECT ?', ["a'b"]).catch((e: any) => e),
+                await conn.execute(BOUND_CALL, ['b'])
+            ];
+        });
+
+        const [refused, bound] = await cluster.withConnection(fn, { maxRetry: 2 });
+
+        expect([refused.code, refused.sent, refused.nodeId])
+            .toEqual(['MDC_UNSAFE_CHARSET', false, 1]);
+        expect(bound.affectedRows).toBe(1);
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(n1.app().slice(0, 4))
+            .toEqual([NAMES_GBK, PROBE, 'prepare ' + BOUND_CALL, 'execute ["b"]']);
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('an error reply makes the charset unknown: it is read again before the next values in ' +
+        'the text', async () => {
+        const { cluster, n1 } = await twoNodes();
+        // mysql2 passes on only the error: the header of the SET before it is never read
+        n1.on(NAMES_THEN_FAIL, { replies: SIGNALLED });
+
+        const refused = await cluster.withConnection(async (conn: any) => {
+            await conn.query('INSERT INTO t VALUES (?)', ['v']);
+            await conn.query(NAMES_THEN_FAIL).catch(() => undefined);
+            return conn.query('SELECT ?', ["a'b"]).catch((e: any) => e);
+        });
+
+        expect([refused.code, refused.sent, refused.nodeId])
+            .toEqual(['MDC_UNSAFE_CHARSET', false, 1]);
+        await backIdle(cluster);
+        expect(n1.app()).toEqual([
+            PROBE, "INSERT INTO t VALUES ('v')", NAMES_THEN_FAIL, PROBE, 'reset'
+        ]);
     });
 });
 
@@ -677,7 +743,7 @@ describe('the round trips of a call (#202)', () => {
         return (await conn.query(READ))[0].n1;
     };
 
-    it('a second call on the same connection: no USE and no DO 0 before fn', async () => {
+    it('a second call on the same connection: no USE and no probe before fn', async () => {
         const { cluster, n1 } = await twoNodes();
 
         expect(await cluster.withConnection(outputs)).toBe('["a"]');
@@ -703,11 +769,11 @@ describe('the round trips of a call (#202)', () => {
         expect(n1.app()).toEqual(['USE `other`', 'reset', 'USE `d`', CALL, READ]);
     });
 
-    it('values in the text first: DO 0 before it, and what fn sends meanwhile waits behind ' +
+    it('values in the text first: the probe before it, and what fn sends meanwhile waits behind ' +
         'it, in call order', async () => {
         const { cluster, n1 } = await twoNodes();
         // slow, so mysql2 would send the statements behind it first if they did not wait
-        n1.on(DO_0, { after: 50 });
+        n1.on(PROBE, { after: 50 });
 
         const [inserted, , rows] = await cluster.withConnection(async (conn: any) => Promise.all([
             insert(conn), conn.execute(BOUND_CALL, ['b']), conn.query(READ)
@@ -716,10 +782,11 @@ describe('the round trips of a call (#202)', () => {
         expect(inserted.affectedRows).toBe(1);
         expect(rows).toEqual([{ n1: '["b"]' }]);
         expect(n1.app().slice(0, 5))
-            .toEqual([DO_0, VALUES_IN, 'prepare ' + BOUND_CALL, 'execute ["b"]', READ]);
+            .toEqual([PROBE, VALUES_IN, 'prepare ' + BOUND_CALL, 'execute ["b"]', READ]);
     });
 
-    it('values in the text after a reply with a header: the mode is known, no DO 0',
+    it('values in the text after a reply with a header: the mode is known, the charset is ' +
+        'not, so the probe goes first',
         async () => {
             const { cluster, n1 } = await twoNodes();
 
@@ -728,11 +795,12 @@ describe('the round trips of a call (#202)', () => {
                 await insert(conn);
             });
 
-            expect(n1.app().slice(0, 3))
-                .toEqual(['prepare ' + BOUND_CALL, 'execute ["a"]', VALUES_IN]);
+            // no header tells the charset, so the probe reads it all the same (#48)
+            expect(n1.app().slice(0, 4))
+                .toEqual(['prepare ' + BOUND_CALL, 'execute ["a"]', PROBE, VALUES_IN]);
         });
 
-    it('values in the text while that DO 0 is out: refused, as while a statement is out',
+    it('values in the text while that probe is out: refused, as while a statement is out',
         async () => {
             const { cluster, n1 } = await twoNodes();
 
@@ -743,7 +811,7 @@ describe('the round trips of a call (#202)', () => {
             expect(first.affectedRows).toBe(1);
             expect([second.code, second.sent, second.nodeId])
                 .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
-            expect(n1.app().slice(0, 2)).toEqual([DO_0, VALUES_IN]);
+            expect(n1.app().slice(0, 2)).toEqual([PROBE, VALUES_IN]);
         });
 
     it('a server with NO_BACKSLASH_ESCAPES: the query that asked is refused, the statements ' +
@@ -757,13 +825,13 @@ describe('the round trips of a call (#202)', () => {
         expect([refused.code, refused.sent, refused.nodeId])
             .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
         expect(called.affectedRows).toBe(1);
-        expect(n1.app().slice(0, 2)).toEqual([DO_0, CALL]);
+        expect(n1.app().slice(0, 2)).toEqual([PROBE, CALL]);
     });
 
-    it('1047 on that DO 0, nothing of fn sent: fn runs again on node 2, the query rejects ' +
+    it('1047 on that probe, nothing of fn sent: fn runs again on node 2, the query rejects ' +
         'with the 1047, sent false', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.on(DO_0, { replies: NOT_READY });
+        n1.on(PROBE, { replies: NOT_READY });
         const seen: any[] = [];
         const fn = jest.fn(async (conn: any) => {
             const [inserted, called] = await Promise.allSettled([insert(conn), conn.query(CALL)]);
@@ -779,27 +847,27 @@ describe('the round trips of a call (#202)', () => {
         const [notReady, held] = seen;
         expect([notReady.errno, notReady.sent, notReady.nodeId]).toEqual([1047, false, 1]);
         expect([held.code, held.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
-        expect(n1.app()).toEqual([DO_0]);
-        expect(n2.app().slice(0, 3)).toEqual([DO_0, VALUES_IN, CALL]);
+        expect(n1.app()).toEqual([PROBE]);
+        expect(n2.app().slice(0, 3)).toEqual([PROBE, VALUES_IN, CALL]);
         // not ready: destroyed, not reset
         await until(() => n1.closed() > closed);
         expect(n1.closed()).toBe(closed + 1);
     });
 
-    it('with retryNotReady false a 1047 on that DO 0 moves nowhere: the call rejects with it',
+    it('with retryNotReady false a 1047 on that probe moves nowhere: the call rejects with it',
         async () => {
             const { cluster, n1, n2 } = await twoNodes();
-            n1.on(DO_0, { replies: NOT_READY });
+            n1.on(PROBE, { replies: NOT_READY });
             const fn = jest.fn(insert);
 
             const { error } = await settle(cluster.withConnection(fn, { retryNotReady: false }));
 
             expect([error.errno, error.sent, error.nodeId]).toEqual([1047, false, 1]);
             expect(fn).toHaveBeenCalledTimes(1);
-            expect([n2.logins(), n1.app()]).toEqual([0, [DO_0]]);
+            expect([n2.logins(), n1.app()]).toEqual([0, [PROBE]]);
         });
 
-    it('1047 on the statement after that DO 0: still the first statement of fn, which runs ' +
+    it('1047 on the statement after that probe: still the first statement of fn, which runs ' +
         'again on node 2', async () => {
         const { cluster, n1 } = await twoNodes();
         n1.on(VALUES_IN, { replies: NOT_READY });
@@ -811,13 +879,13 @@ describe('the round trips of a call (#202)', () => {
         expect(await cluster.withConnection(fn)).toBe(2);
 
         expect(fn).toHaveBeenCalledTimes(2);
-        expect(n1.app()).toEqual([DO_0, VALUES_IN]);
+        expect(n1.app()).toEqual([PROBE, VALUES_IN]);
     });
 
-    it('that DO 0 past the timeout: the connection is destroyed, the query rejects, no other ' +
+    it('that probe past the timeout: the connection is destroyed, the query rejects, no other ' +
         'node', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.on(DO_0, 'stays silent');
+        n1.on(PROBE, 'stays silent');
         const closed = n1.closed();
 
         const { error } = await settle(cluster.withConnection(insert, { timeout: 100 }));
@@ -826,13 +894,13 @@ describe('the round trips of a call (#202)', () => {
             .toEqual(['PROTOCOL_SEQUENCE_TIMEOUT', false, 1]);
         expect(n2.logins()).toBe(0);
         await until(() => n1.closed() > closed);
-        expect(n1.app()).toEqual([DO_0]);
+        expect(n1.app()).toEqual([PROBE]);
     });
 
-    it('1047 on that DO 0 after fn sent a statement: no other node, fn runs once, and the ' +
+    it('1047 on that probe after fn sent a statement: no other node, fn runs once, and the ' +
         'statements behind it still go', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.on(DO_0, { replies: NOT_READY });
+        n1.on(PROBE, { replies: NOT_READY });
         let held: any;
         const fn = jest.fn(async (conn: any) => {
             // rows, with no header: the mode stays unknown
@@ -849,13 +917,13 @@ describe('the round trips of a call (#202)', () => {
         expect(held.status).toBe('fulfilled');
         expect(fn).toHaveBeenCalledTimes(1);
         expect([n2.logins(), n2.app()]).toEqual([0, []]);
-        expect(n1.app().slice(0, 3)).toEqual([READ, DO_0, CALL]);
+        expect(n1.app().slice(0, 3)).toEqual([READ, PROBE, CALL]);
     });
 
-    it('packets out of order on that DO 0: the query and the statements behind it were not ' +
+    it('packets out of order on that probe: the query and the statements behind it were not ' +
         'sent, and reject as the connection is destroyed. No other node', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.on(DO_0, 'out of order');
+        n1.on(PROBE, 'out of order');
         const closed = n1.closed();
         let inFn: any[] = [];
         const started = Date.now();
@@ -872,14 +940,14 @@ describe('the round trips of a call (#202)', () => {
         expect(Date.now() - started).toBeLessThan(1000);
         expect(n2.logins()).toBe(0);
         await until(() => n1.closed() > closed);
-        expect(n1.app()).toEqual([DO_0]);
+        expect(n1.app()).toEqual([PROBE]);
     });
 
-    it('a lost connection on that DO 0: the query rejects with it, sent false, the statements ' +
+    it('a lost connection on that probe: the query rejects with it, sent false, the statements ' +
         'behind it as the connection is destroyed. Told to passive health, no other node',
         async () => {
             const { cluster, n1, n2 } = await twoNodes({ healthCheck: { interval: LONG } });
-            n1.on(DO_0, 'hangs up');
+            n1.on(PROBE, 'hangs up');
             const told = jest.spyOn(cluster.pools[0].status, 'realFailure');
             let inFn: any[] = [];
 
@@ -893,17 +961,17 @@ describe('the round trips of a call (#202)', () => {
                 .toEqual(['PROTOCOL_CONNECTION_LOST', true, false, 1]);
             expect([inFn[1].code, inFn[1].sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
             expect(told).toHaveBeenCalledWith(error, false);
-            expect([n2.logins(), n1.app()]).toEqual([0, [DO_0]]);
+            expect([n2.logins(), n1.app()]).toEqual([0, [PROBE]]);
         });
 
-    it('mysql2 throws at the send of that DO 0: the query rejects with the throw, sent false, ' +
+    it('mysql2 throws at the send of that probe: the query rejects with the throw, sent false, ' +
         'a later statement of fn still goes, no other node', async () => {
         const { cluster, n1, n2 } = await twoNodes();
         const thrown = new TypeError('mysql2 refused it');
         cluster.pools[0]._pool.once('acquire', (acquired: any) => {
             const query = acquired.query.bind(acquired);
             jest.spyOn(acquired, 'query').mockImplementation((...args: any[]) => {
-                if (args[0]?.sql === DO_0) throw thrown;
+                if (args[0]?.sql === PROBE) throw thrown;
                 return query(...args);
             });
         });
@@ -923,12 +991,12 @@ describe('the round trips of a call (#202)', () => {
         expect(n1.app()).toEqual([CALL, 'reset']);
     });
 
-    it('an abort while that DO 0 is out: the query and the statements behind it reject with ' +
+    it('an abort while that probe is out: the query and the statements behind it reject with ' +
         'the reason', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.on(DO_0, 'stays silent');
+        n1.on(PROBE, 'stays silent');
         const controller = new AbortController();
-        const asked = n1.gets(DO_0);
+        const asked = n1.gets(PROBE);
         const closed = n1.closed();
         let inFn: unknown[] = [];
 
@@ -943,13 +1011,13 @@ describe('the round trips of a call (#202)', () => {
         await until(() => inFn.length === 2);
         expect(inFn).toEqual(['gave up', 'gave up']);
         await until(() => n1.closed() > closed);
-        expect([n1.app(), n2.logins()]).toEqual([[DO_0], 0]);
+        expect([n1.app(), n2.logins()]).toEqual([[PROBE], 0]);
     });
 
-    it('fn settles while that DO 0 is out: the statements behind it reject, one warn line',
+    it('fn settles while that probe is out: the statements behind it reject, one warn line',
         async () => {
             const { cluster, n1 } = await twoNodes();
-            n1.on(DO_0, 'stays silent');
+            n1.on(PROBE, 'stays silent');
             const warned = jest.spyOn(cluster._context.logger, 'warn');
             const closed = n1.closed();
             let held: Promise<any>[] = [];
@@ -966,12 +1034,12 @@ describe('the round trips of a call (#202)', () => {
             expect(warned).toHaveBeenCalledTimes(1);
             expect(warned.mock.calls[0][0]).toMatch(/settled with 2 statement\(s\) still out/);
             await until(() => n1.closed() > closed);
-            expect(n1.app()).toEqual([DO_0]);
+            expect(n1.app()).toEqual([PROBE]);
         });
 
-    it('statements behind that DO 0 that fn forgot are no unhandled rejection', async () => {
+    it('statements behind that probe that fn forgot are no unhandled rejection', async () => {
         const { cluster, n1 } = await twoNodes();
-        n1.on(DO_0, 'stays silent');
+        n1.on(PROBE, 'stays silent');
         const unhandled = jest.fn();
         process.on('unhandledRejection', unhandled);
         const closed = n1.closed();

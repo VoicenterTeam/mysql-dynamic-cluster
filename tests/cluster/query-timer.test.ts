@@ -44,6 +44,12 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+// what the pool sends to read the session of a connection before values in the text (#48)
+const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS ' +
+    'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
+    'AS tracked';
+// its row from a session in the default sql_mode and the charset of mysql2's login
+const PROBE_ROW = { sql_mode: '', charset: 'utf8mb4', autocommit: '1' };
 const column = (name: string) => ({
     catalog: 'def', schema: '', table: '', orgTable: '', name, orgName: '',
     characterSet: 33, columnLength: 384, columnType: 253, flags: 0, decimals: 0
@@ -82,7 +88,7 @@ type Mode =
     // closes the connection the statement, or the execute of a bound one, comes on
     | 'hangs up on the statement'
     | 'ignores USE'
-    | 'ignores DO 0';
+    | 'ignores the probe';
 
 interface INode {
     port: number,
@@ -150,7 +156,11 @@ const listen = async (connections: number): Promise<INode> => {
             note(sql);
             if (sql === APP_SQL) return statement();
             if (sql.startsWith('USE ') && mode === 'ignores USE') return;
-            if (sql === 'DO 0' && mode === 'ignores DO 0') return;
+            if (sql === PROBE && mode === 'ignores the probe') return;
+            if (sql === PROBE) {
+                connection.sequenceId = 1;
+                return connection.writeTextResult([PROBE_ROW], Object.keys(PROBE_ROW).map(column));
+            }
             if (sql === 'START TRANSACTION') return ok(connection, IN_TRANSACTION | AUTOCOMMIT);
             ok(connection);
         });
@@ -271,11 +281,11 @@ describe('an aborted call leaves no timer', () => {
         expect(order).toEqual(['USE `other`']);
     });
 
-    it('the DO 0 before values in the text, on a connection whose sql_mode is unknown',
+    it('the probe before values in the text, on a connection whose session is unknown',
         async () => {
-            const order = await aborted('ignores DO 0', (cluster, signal) =>
+            const order = await aborted('ignores the probe', (cluster, signal) =>
                 cluster.query(WITH_VALUE, [1], { signal, timeout: LATER, redis: false }));
-            expect(order).toEqual(['DO 0']);
+            expect(order).toEqual([PROBE]);
         });
 });
 
@@ -396,9 +406,9 @@ describe('a command that runs out of its timeout', () => {
         expect([error.errors[0].nodeId, error.errors[0].error.sent]).toEqual([1, false]);
     });
 
-    it('DO 0: sent: false, and the next node is tried', async () => {
+    it('the probe: sent: false, and the next node is tried', async () => {
         const { cluster, n1, n2 } = await twoNodes();
-        n1.become('ignores DO 0');
+        n1.become('ignores the probe');
 
         const { result } = await settle(cluster.query(WITH_VALUE, [1], {
             timeout: SHORT, redis: false, maxRetry: 2
@@ -406,8 +416,8 @@ describe('a command that runs out of its timeout', () => {
         await until(() => n1.open() === 0, 'the connection to close');
 
         expect(result.affectedRows).toBe(1);
-        expect(n1.order()).toEqual(['DO 0']);
-        expect(n2.order()).toEqual(['DO 0', APP_SQL]);
+        expect(n1.order()).toEqual([PROBE]);
+        expect(n2.order()).toEqual([PROBE, APP_SQL]);
     });
 
     it('multiStatementQuery(): the error of mysql2, no ROLLBACK, the connection destroyed',

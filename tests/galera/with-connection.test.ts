@@ -7,9 +7,13 @@ import { cleanUp, describeRig, logger, readEnv, rootTo, until, untilEveryNode } 
 // connection, so a procedure's OUT parameter is read with a SELECT after its CALL. The release
 // resets the session for the next caller, a statement fn sent runs once, and a node that
 // answers the first statement with 1047 hands fn to another node. #202: a call sends no USE
-// and no DO 0 before fn on a connection it knows. The package's default settings, as the app
-// user, cluster hashing off. Skipped unless MDC_TEST_GALERA is set
+// and no probe of the session before fn on a connection it knows. The package's default
+// settings, as the app user, cluster hashing off. Skipped unless MDC_TEST_GALERA is set
 const TABLE = 'contract_lent';
+// what the pool sends to read the session of a connection before values in the text (#48)
+const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS ' +
+    'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
+    'AS tracked';
 // It reads a table: a node out of the primary component answers a SELECT without one
 const WHO = `SELECT @@hostname AS host, COUNT(*) AS n FROM ${TABLE}`;
 
@@ -209,7 +213,7 @@ describeRig('withConnection, on Galera', () => {
     });
 
     // #202. One node and one connection, so each call gets the connection the call before it
-    // had. Every USE and DO 0 a mysql2 connection is asked to send is written down: only the
+    // had. Every USE and probe a mysql2 connection is asked to send is written down: only the
     // pool and fn send them
     describe('the round trips of a call', () => {
         let one: ReturnType<typeof createPoolCluster>;
@@ -247,7 +251,7 @@ describeRig('withConnection, on Galera', () => {
             const spy = jest.spyOn(owner, 'query').mockImplementation(
                 function (this: unknown, ...args: any[]) {
                     const sql = typeof args[0] === 'string' ? args[0] : args[0]?.sql;
-                    if (sql === 'DO 0' || /^USE /i.test(sql ?? '')) sent.push(sql);
+                    if (sql === PROBE || /^USE /i.test(sql ?? '')) sent.push(sql);
                     return original.apply(this, args);
                 }
             );
@@ -255,7 +259,7 @@ describeRig('withConnection, on Galera', () => {
         });
         afterEach(() => restore());
 
-        it('the OUT-parameter call twice on one connection: no USE and no DO 0 before fn, and ' +
+        it('the OUT-parameter call twice on one connection: no USE and no probe before fn, and ' +
             'the reset between them', async () => {
             const outputs = () => one.withConnection(async conn => {
                 const [left] = await conn.query<any>('SELECT @x AS x');
@@ -287,7 +291,7 @@ describeRig('withConnection, on Galera', () => {
             expect(sent).toEqual(['USE information_schema', pools]);
         });
 
-        it('values in the text after the reset: one DO 0 before the first, none after',
+        it('values in the text after the reset: one probe before the first, none after',
             async () => {
                 const values = await one.withConnection(async conn => [
                     (await conn.query<any>('SELECT ? AS v', ['a']))[0].v,
@@ -295,13 +299,13 @@ describeRig('withConnection, on Galera', () => {
                 ]);
 
                 expect(values).toEqual(['a', "b'c"]);
-                expect(sent).toEqual(['DO 0']);
+                expect(sent).toEqual([PROBE]);
             });
     });
 
     // A node out of the primary component answers DO 0 and USE with 1047 too (measured on
     // the rig), so a borrow that sends one of them moves on with sent false before fn runs.
-    // The borrow of withConnection() sends no DO 0 (#202), and no USE on a connection on the
+    // The borrow of withConnection() sends no probe (#202), and no USE on a connection on the
     // database of the pool. A query() of DO 0 leaves the connection of the node asked first
     // clean and on that database, and it is the one the next borrow takes from that node
     it('a node that answers the first statement of fn with 1047: fn runs again on another ' +

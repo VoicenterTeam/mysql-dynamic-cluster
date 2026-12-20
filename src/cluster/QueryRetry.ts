@@ -10,6 +10,9 @@ const REFUSED_LOGIN: ReadonlySet<number> = new Set([1045, 1698, 1044, 3118, 3955
 // The pool refused to send values written into the text on a connection whose server has
 // NO_BACKSLASH_ESCAPES. Another node can have the same sql_mode: the app has to use execute
 const UNSAFE_SQL_MODE = 'MDC_UNSAFE_SQL_MODE';
+// The same refusal on a connection whose session reads its text in another charset than the
+// one mysql2 sends, either of them multi-byte (#48). Another node can have the same charset
+const UNSAFE_CHARSET = 'MDC_UNSAFE_CHARSET';
 // The packets of a reply came out of order: a defect of the client or the server, not of the
 // network. Another node would meet it again
 const OUT_OF_ORDER = 'MDC_PACKETS_OUT_OF_ORDER';
@@ -18,9 +21,9 @@ const OUT_OF_ORDER = 'MDC_PACKETS_OUT_OF_ORDER';
  * Whether cluster.query() may send the statement to the next node after a node failed it.
  * The only place that decides it. Yes when the statement cannot have run on that node: it was
  * never sent, or the node answered 1047 and the query did not set retryNotReady to false.
- * Never after a refused login or an MDC_UNSAFE_SQL_MODE refusal, although its statement was
- * not sent, and never after MDC_PACKETS_OUT_OF_ORDER. Never once the signal of the query
- * aborted: in the call of the node, as the pool says, or since that call failed
+ * Never after a refused login or an MDC_UNSAFE_SQL_MODE or MDC_UNSAFE_CHARSET refusal, although
+ * its statement was not sent, and never after MDC_PACKETS_OUT_OF_ORDER. Never once the signal
+ * of the query aborted: in the call of the node, as the pool says, or since that call failed
  * @param error what the query of the node was rejected with
  * @param outcome what Pool.query() said of the call. A node that tells nothing counts as one
  * the statement was sent to
@@ -42,7 +45,8 @@ export function mayTryNextNode(
     };
     const errno = read('errno');
     const code = read('code');
-    if (REFUSED_LOGIN.has(errno) || code === UNSAFE_SQL_MODE || code === OUT_OF_ORDER) {
+    if (REFUSED_LOGIN.has(errno) || code === UNSAFE_SQL_MODE || code === UNSAFE_CHARSET ||
+        code === OUT_OF_ORDER) {
         return false;
     }
     if (outcome.sent === false) return true;

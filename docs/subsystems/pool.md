@@ -264,14 +264,15 @@ The `Promise` callback chain is, in order:
    mysql2 and an abort while the request waits, the probe of a connection
    that was idle longer than `probeIdle`, or one the reaper's ping is
    still out on, then a reset when it is dirty,
-   `USE` when it is on another database, and `DO 0` for a call with
-   values in its text when the `sql_mode` of the connection is unknown, see
+   `USE` when it is on another database, and the session probe for a call
+   with values in its text when the `sql_mode` or the charset of the
+   connection is unknown, see
    [The session of a connection](#the-session-of-a-connection). Most of
    the time it sends nothing. No change of user is sent, since 4.0.0. On
    error, records the attempt with its `error.type` and rejects with
    `sent: false`: mysql2 gave no connection, `"Can't find connection.
    Maybe it was unexpectedly closed."`, every connection failed its probe,
-   or the reset, `USE` or `DO 0` failed or timed out. With the `signal` query
+   or the reset, `USE` or probe failed or timed out. With the `signal` query
    option, an abort in any of these steps destroys the connection the call
    holds, see [cluster.md](./cluster.md#the-signal-option).
 2. From here on `_borrow.watch(conn, ...)` listens for packets out of
@@ -282,10 +283,14 @@ The `Promise` callback chain is, in order:
 3. The guard, since 4.0.0: a call without `execute` whose `valuesInText`
    is set (the cluster's formatting changed the text), on a connection
    whose `_session.noBackslashEscapes(conn)` is true, rejects
-   with `MDC_UNSAFE_SQL_MODE` and `sent: false` through `fail()`. The
-   statement is not sent, and the connection goes back as it is. The
-   borrow passed `valuesInText` to the prepare step, which sent `DO 0`
-   when the mode was unknown, so the guard reads a known mode. See
+   with `MDC_UNSAFE_SQL_MODE` and `sent: false` through `fail()`. So does
+   one whose `_session.unsafeCharset(conn)` is true, with
+   `MDC_UNSAFE_CHARSET` and `sent: false` (#48): the session reads its text
+   in another charset than the one mysql2 sends, and one of the two is
+   multi-byte. The statement is not sent, and the connection goes back as
+   it is. The borrow passed `valuesInText` to the prepare step, which sent
+   the probe when the mode or the charset was unknown, so the guard reads
+   a known state. See
    [cluster.md](./cluster.md#values-in-the-text-under-no_backslash_escapes).
 4. The send step, the one step a bound statement does differently (the pool
    sets `timing.step` to `statement` right before it, and back to the step
@@ -555,19 +560,62 @@ every other command of the pool. `query()` and
   unknown. A connection seen for the first time has it unknown, and a
   reset makes it unknown again: the session gets the `sql_mode` of the
   server back, and mysql2 does not show the header of the reply to a
-  reset. `prepare()` takes `valuesInText`: when it is set and the mode is
-  unknown, it sends `DO 0` after the reset and the `USE`, within the
-  timeout of the query, and `observe()` reads its header. An error there
-  marks the connection dirty and fails the call with `sent: false`.
+  reset. `prepare()` takes `valuesInText`: when it is set and
+  `mustAsk(connection)` is true, it sends the probe after the reset and
+  the `USE`, within the timeout of the query. An error there marks the
+  connection dirty and fails the call with `sent: false`.
   `query()` reads the bit through `noBackslashEscapes(connection)`, false
   while unknown, to refuse values written into the text. Since 4.3.1-rc.5,
-  `sqlModeKnown(connection)` says whether it is known, for the `DO 0` of a
-  `withConnection()` statement (#202). Inside a transaction of
+  `sqlModeKnown(connection)` says whether it is known (#202). Inside a
+  transaction of
   `multiStatementQuery()` only the `COMMIT` or `ROLLBACK` sets it, as for
   the dirty rule, and an error reply makes it unknown. A clean `ROLLBACK`
   after it sets it again, and the reset at the release forgets it.
+- **`charset` and the probe** (#48). The probe is
+  `SESSION_PROBE` in `SessionState.ts`:
+  `SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS charset, @@SESSION.autocommit AS autocommit`.
+  It replaces the `DO 0` that earlier releases sent. Its reply is a row,
+  and `learn()` reads it after `observe()`: the `sql_mode` sets
+  `noBackslashEscapes`, the `charset` is kept, and `autocommit` `0` marks
+  the connection dirty, the role the header of `DO 0` had for the dirty
+  rule. No header tells the charset. So it is unknown on a new connection,
+  after every reset and after an error reply, and a connection whose
+  `sql_mode` a header told still gets the probe once per connection and
+  per reset. `mustAsk(connection)` says when it is sent: values in the
+  text, and the `sql_mode` or the charset unknown. Not when the
+  `sql_mode` is known to have `NO_BACKSLASH_ESCAPES`, since the call is
+  refused anyway. `unsafeCharset(connection)` is true when the session
+  reads its text in another charset than the one mysql2 sends it in and
+  either of the two is `big5`, `cp932`, `gbk`, `sjis` or `gb18030`: the
+  escaping of mysql2 does not protect a value written into the text
+  there. mysql2 sends in the charset of its login, or the one session
+  tracking last reported. `unsafeCharset()` is false while the charset is
+  unknown.
+  - A header whose session tracking reports `character_set_client` sets
+    the charset, as mysql2 reads it from the same header.
+  - The probe also reads `session_track_system_variables`. When the
+    session does not track `character_set_client`, every reply makes the
+    charset unknown, so a `SET NAMES` of the app is read again before the
+    next values in the text. Such a session gets the probe before every
+    `query()` with values in its text.
+  - A reset gives the session the defaults of the server, utf8mb4 on a
+    default MySQL 8, which is the charset mysql2 logs in with. mysql2
+    keeps sending in the one session tracking last reported, so the reset
+    puts the charset number of the login back on the connection. On a
+    server whose default charset is one of the five, a connection refuses
+    values in the text after its first reset.
+  - Tracking counts only when mysql2 asked for it at the login and the
+    server offers it, as the capability flags of the connection say. With
+    `flags` that turn `SESSION_TRACK` off, every reply makes the charset
+    unknown, as on a session that does not track it.
+  - An app that turns session tracking off after the probe, then sends
+    `SET NAMES`, goes unseen until the next reset or error reply, and so
+    does a proxy that drops the tracking data.
+  - A `SET NAMES` inside `multiStatementQuery()` is seen by the rule for
+    the database only, so the charset stays as the probe read it. Values
+    in the text can then be refused until the next reset, the safe side.
 - **The time limit of a command.** Since 4.0.0 (#120). `send()` sends the
-  statement of `query()` and `execute()`, the `USE` and the `DO 0` before
+  statement of `query()` and `execute()`, the `USE` and the probe before
   it, and `START TRANSACTION`, the statements, `COMMIT` and `ROLLBACK` of
   `multiStatementQuery()`, each within the `timeout` of the call, by a
   timer of the pool. mysql2 is handed no `timeout`: it clears the timer of
@@ -609,11 +657,11 @@ every other command of the pool. `query()` and
   release of a lent connection leaves none such.
 - **A connection of `withConnection()`.** Since 4.3.1-rc.4 (#199). The
   borrow gets it ready as for a `query()` with no values in its text: a reset
-  when dirty and a `USE` when on another database, no `DO 0` (#202). Then
+  when dirty and a `USE` when on another database, no probe (#202). Then
   nothing of the pool is sent between the statements of `fn`: `prepare()`
   would reset a dirty connection and wipe the user variables or the
-  transaction of `fn`. The one exception is the `DO 0` a statement of `fn`
-  with values in its text sends first while `sqlModeKnown()` is false. Each
+  transaction of `fn`. The one exception is the probe a statement of `fn`
+  with values in its text sends first while `mustAsk()` is true. Each
   statement of `fn` goes through `send()` and `observe()`, and a bound one
   through `executed()`, as for `query()`. After the first one, `used()` marks
   the session dirty, without the closes of `lend()`: the replies of `fn` keep
@@ -698,8 +746,8 @@ it also holds `enter`, which `take()` calls each time it sets the step,
    through `IPoolCall` of `Pool.query()`.
 3. **For a statement** (`target` given), `_prepare` calls
    `SessionState.prepare()`: a reset when dirty, `USE` for another
-   database, and `DO 0` when the target has `valuesInText` and the
-   `sql_mode` of the connection is unknown. An error there is told to
+   database, and the probe when the target has `valuesInText` and the
+   `sql_mode` or the charset of the connection is unknown. An error there is told to
    passive health and gives the
    connection back. An abort, or packets out of order, drop it. Without a
    target, for `getConnection()`, the connection is handed out as it is.

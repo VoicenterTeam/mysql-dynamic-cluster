@@ -101,6 +101,12 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+// what the pool sends to read the session of a connection before values in the text (#48)
+const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_client AS ' +
+    'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
+    'AS tracked';
+// its row from a session in the default sql_mode and the charset of mysql2's login
+const PROBE_ROW = { sql_mode: '', charset: 'utf8mb4', autocommit: '1' };
 const column = (name: string, columnType = 253) => ({
     catalog: 'def', schema: '', table: '', orgTable: '', name, orgName: '',
     characterSet: columnType === 253 ? 33 : 63, columnLength: 384, columnType,
@@ -120,7 +126,7 @@ const STATUS = [
 
 // A node that takes every login. It answers SHOW with the status rows, SELECT d with one
 // DATETIME, and any other statement, a change of user and a reset with an OK. It writes down
-// every statement of the app: not SHOW, nor the DO 0 that reads the sql_mode of a session
+// every statement of the app: not SHOW, nor the probe that reads the session (#48)
 const listen = (): Promise<{ port: number, got: string[] }> => {
     const server: any = (mysql as any).createServer();
     const connections: any[] = [];
@@ -156,7 +162,12 @@ const listen = (): Promise<{ port: number, got: string[] }> => {
                 connection.writeTextResult(STATUS, [column('Variable_name'), column('Value')]);
                 return;
             }
-            if (sql !== 'DO 0') got.push(sql);
+            if (sql === PROBE) {
+                connection.writeTextResult([PROBE_ROW], Object.keys(PROBE_ROW).map(name =>
+                    column(name)));
+                return;
+            }
+            got.push(sql);
             if (sql === 'SELECT d') {
                 connection.writeTextResult([{ d: NODE_DATETIME }], [column('d', DATETIME)]);
             } else {

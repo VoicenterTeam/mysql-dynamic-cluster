@@ -86,7 +86,8 @@ describeRig('bound values on MySQL 8.0.42', () => {
 });
 
 // The mode set for the server, not by a statement of the app: a new session has it, and the
-// pool learns it from the header of DO 0. sql_mode is not replicated, so one node is enough
+// pool learns it from its probe of the session (#48). sql_mode is not replicated, so one node
+// is enough
 describeRig('a node whose global sql_mode has NO_BACKSLASH_ESCAPES', () => {
     let cluster: any;
     let root: any;
