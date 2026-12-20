@@ -330,7 +330,8 @@ describe('mysql_dynamic_cluster.health_check.duration', () => {
             .toStrictEqual({ ...NODE, [RESULT]: 'error', 'error.type': '_OTHER' });
     });
 
-    it('records error with _OTHER for the timeout of the check itself', async () => {
+    // its own name, and still no code in checkError: the package made it (#210)
+    it('records error with MDC_CHECK_TIMEOUT for the timeout of the check itself', async () => {
         const pool = await connectedPool();
         const sdk = registeredSdk();
         pool.query = () => new Promise(() => undefined);
@@ -343,7 +344,73 @@ describe('mysql_dynamic_cluster.health_check.duration', () => {
         const health = (await sdk.collect())[HEALTH];
         expect(counts(health)).toEqual([1]);
         expect(health.points[0].attributes)
+            .toStrictEqual({ ...NODE, [RESULT]: 'error', 'error.type': 'MDC_CHECK_TIMEOUT' });
+        expect(pool.status.checkError).toStrictEqual({});
+    });
+
+    it('records _OTHER for an error of the query with the text of that timeout', async () => {
+        const pool = await connectedPool();
+        const sdk = registeredSdk();
+        fails(pool, new Error('Status check timeout'));
+        await pool.status.checkStatus();
+
+        const health = (await sdk.collect())[HEALTH];
+        expect(health.points[0].attributes)
             .toStrictEqual({ ...NODE, [RESULT]: 'error', 'error.type': '_OTHER' });
+    });
+
+    it('records _OTHER for a query rejected with undefined', async () => {
+        const pool = await connectedPool();
+        const sdk = registeredSdk();
+        pool.query = () => Promise.reject(undefined);
+        await pool.status.checkStatus();
+
+        const health = (await sdk.collect())[HEALTH];
+        expect(health.points[0].attributes)
+            .toStrictEqual({ ...NODE, [RESULT]: 'error', 'error.type': '_OTHER' });
+    });
+
+    // A times out while B is out, and B fails after that: only A is the timeout
+    it('names only the check its own timer ended, with two checks out at once', async () => {
+        const pool = await connectedPool();
+        const sdk = registeredSdk();
+        let failB: (error: any) => void = () => undefined;
+        pool.query = jest.fn()
+            .mockImplementationOnce(() => new Promise(() => undefined))
+            .mockImplementationOnce(() => new Promise((_, reject) => { failB = reject; }));
+        jest.useFakeTimers();
+        const a = pool.status.checkStatus();
+        await jest.advanceTimersByTimeAsync(CHECK_TIMEOUT / 2);
+        const b = pool.status.checkStatus();
+        await jest.advanceTimersByTimeAsync(CHECK_TIMEOUT / 2);
+        await a;
+        failB(coded({ code: '' }));
+        await b;
+        jest.useRealTimers();
+
+        expect(pool.query).toHaveBeenCalledTimes(2);
+        const types = (await sdk.collect())[HEALTH].points
+            .map(point => [point.attributes['error.type'], point.value.count]).sort();
+        expect(types).toEqual([['MDC_CHECK_TIMEOUT', 1], ['_OTHER', 1]]);
+    });
+
+    it('records the next failed check by its own error, after a timeout', async () => {
+        const pool = await connectedPool();
+        const sdk = registeredSdk();
+        const query = pool.query;
+        pool.query = () => new Promise(() => undefined);
+        jest.useFakeTimers();
+        const check = pool.status.checkStatus();
+        jest.advanceTimersByTime(CHECK_TIMEOUT);
+        await check;
+        jest.useRealTimers();
+        pool.query = query;
+        fails(pool, coded({ code: '' }));
+        await pool.status.checkStatus();
+
+        const types = (await sdk.collect())[HEALTH].points
+            .map(point => [point.attributes['error.type'], point.value.count]).sort();
+        expect(types).toEqual([['MDC_CHECK_TIMEOUT', 1], ['_OTHER', 1]]);
     });
 
     it('leaves the cluster name out when the cluster has none', async () => {

@@ -1670,6 +1670,17 @@ describe('health check with a healthCheck block: what stays as it was', () => {
         expect(await read()).toEqual(wanted);
     });
 
+    // its own name on the metric, and nodes() as before: no code for an error of the package
+    it('a check that hangs past its timeout is an error check of MDC_CHECK_TIMEOUT', async () => {
+        expect(await upAfterEach({}, 'P H')).toBe('U U');
+
+        const errors = (await collect())[HEALTH]
+            .filter(point => point.attributes[RESULT] === 'error')
+            .map(point => [point.attributes['error.type'], point.value.count]);
+        expect(errors).toEqual([['MDC_CHECK_TIMEOUT', 1]]);
+        expect(info().checkError).toStrictEqual({});
+    });
+
     it('a refused check is an error check, and the node is not valid', async () => {
         expect(await upAfterEach({}, 'P D')).toBe('U d');
 

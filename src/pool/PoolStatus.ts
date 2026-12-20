@@ -19,7 +19,7 @@ import { Settings } from "../utils/Settings";
 import { QueryTimer } from "../utils/QueryTimer";
 import { INodeCheckError } from "../types/NodeInterfaces";
 import Metrics from "../metrics/Metrics";
-import { HealthCheckResult } from "../types/MetricsInterfaces";
+import { HealthCheckErrorType, HealthCheckResult } from "../types/MetricsInterfaces";
 
 // why passive health took a node down, as the log names it
 type PassiveReason = 'passive_connect' | 'passive_lost' | 'passive_timeout'
@@ -236,6 +236,9 @@ export class PoolStatus {
         let asking = false;
         // for passive health: this check is out, from here until it sets the next one
         let out = false;
+        // what the timer of this check rejects with, to tell it from an error of the query
+        // that has the same text
+        let timeout: Error | undefined;
         const over = () => {
             if (out) this._checksOut--;
             out = false;
@@ -263,7 +266,7 @@ export class PoolStatus {
                 result = await Promise.race([
                     this._askNode(asked),
                     new Promise<never>((_, reject) => {
-                        const timedOut = () => reject(new Error("Status check timeout"));
+                        const timedOut = () => reject(timeout = new Error("Status check timeout"));
                         checkTimer = setTimeout(() => {
                             if (!this._healthCheck) return timedOut();
                             // Node runs a timer that is due before it reads the sockets,
@@ -381,7 +384,9 @@ export class PoolStatus {
             } finally {
                 // the last step here too, after the next check is set and the app was told.
                 // In a finally, so a step that throws above cannot leave the check uncounted
-                this._recordCheck('error');
+                // the timeout has a name of its own on the metric alone (#210)
+                this._recordCheck('error', timeout !== undefined && err === timeout
+                    ? 'MDC_CHECK_TIMEOUT' : undefined);
             }
         }
     }
@@ -747,15 +752,18 @@ export class PoolStatus {
      * is recorded in the status gets here, never one that was dropped or did not run.
      * Both branches call it last, so nothing a record does comes before what the check does
      * @param result how the check ended
+     * @param errorType the name of a failure the package made itself, for the error.type of
+     * a check whose checkError has no code
      * @private
      */
-    private _recordCheck(result: HealthCheckResult) {
+    private _recordCheck(result: HealthCheckResult, errorType?: HealthCheckErrorType) {
         Metrics.recordHealthCheck(this._queryTime, {
             poolName: this._pool.metricName,
             host: this._pool.host,
             port: this._pool.port,
             result,
             checkError: this._checkError,
+            errorType,
             clusterName: this._context.clusterName,
             serverAttributes: this._context.serverAttributes
         });

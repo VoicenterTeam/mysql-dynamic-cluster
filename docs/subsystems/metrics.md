@@ -154,10 +154,18 @@ and gives none (#106). Both follow the rule of
 `checkError`, see
 [health-and-scoring.md](./health-and-scoring.md#the-error-of-the-last-check).
 `error.type` is the `code` of the error when mysql2, the socket or the server
-made it, such as `ECONNREFUSED` or `ER_ACCESS_DENIED_ERROR`. It is `_OTHER`
-for every failure the package made itself: the timeout of the check, a pool
-with no mysql2 pool yet, the error an app passed to `failWaiting()`, and
-anything thrown after the answer came. Those have no status code either.
+made it, such as `ECONNREFUSED` or `ER_ACCESS_DENIED_ERROR`. A check that
+ran into its own time limit has `MDC_CHECK_TIMEOUT` (#210). Up to 4.3.2 it
+had `_OTHER`, so a dashboard or alert that reads `_OTHER` as a timed out
+check needs the new value. It is `_OTHER` for every other failure the
+package made itself, such as a pool with no mysql2 pool yet, the reset of
+a connection that did not answer in time (`Reset timeout`), the error an
+app passed to `failWaiting()`, and anything thrown after the answer came.
+None of these failures has a status code, the timeout included. The name
+is on the metric alone: `checkError`
+stays empty for the timeout, and the error of `pool_check_failed` has no
+`code`, see
+[health-and-scoring.md](./health-and-scoring.md#the-error-of-the-last-check).
 
 The result is about one check and not about the node. A node stays valid
 after one failed check, and the second failed check in a row takes it out.
@@ -202,7 +210,7 @@ records that attempt with the same attributes.
   when that is a whole number above 0. The
   health-check record has `_OTHER` and no status code for the same check.
 - A check that hits its timeout is recorded as a health check at that
-  moment. Its operation record is made when the query attempt itself ends.
+  moment, with `MDC_CHECK_TIMEOUT`. Its operation record is made when the query attempt itself ends.
   That is later, and never for an attempt that keeps waiting for a
   connection. A check of a node with a `healthCheck` block that hits its
   timeout drops its connection, so that attempt never ends and has no
@@ -336,7 +344,7 @@ to look.
 | `db.system.name` | `mysql` | operation, query, connection, wait, health check, node |
 | `db.namespace` | Database of the query. On the cluster metric only when the caller passed `database`. Left out with `metrics.serverAttributes: false`. | operation, query |
 | `db.operation.name` | First SQL keyword, see below | operation, query |
-| `error.type` | mysql2 error `code` such as `ER_ACCESS_DENIED_ERROR` or `ECONNREFUSED`, or `_OTHER`. Set only on failure. Since 4.1.1 a `code` that throws when it is read counts as none on the operation and query metrics, and the point is still written. | operation, query, health check |
+| `error.type` | mysql2 error `code` such as `ER_ACCESS_DENIED_ERROR` or `ECONNREFUSED`, or `_OTHER`. On the health check `MDC_CHECK_TIMEOUT` for a check that ran into its own time limit (#210). Set only on failure. Since 4.1.1 a `code` that throws when it is read counts as none on the operation and query metrics, and the point is still written. | operation, query, health check |
 | `db.response.status_code` | `errno` of the error as a string, when it is a whole number above 0: the error number of the server. The negative `errno` of a socket, such as `-111`, gives none (#106). On the health check only for an error of mysql2, the socket or the server. Since 4.1.1 an `errno` that throws when it is read counts as none. | operation, query, health check |
 | `server.address`, `server.port` | Host and port of the pool. Left out with `metrics.serverAttributes: false`. | operation, connection, wait, health check, node |
 | `db.client.connection.pool.name` | Pool `name` setting, `host:port` by default. With `metrics.serverAttributes: false` the `id` of a host without a `name`. | operation, connection, wait, health check, node |

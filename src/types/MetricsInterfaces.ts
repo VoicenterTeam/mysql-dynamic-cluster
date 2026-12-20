@@ -50,6 +50,8 @@ export interface IQueryMetricOptions {
 // validator passed or said no. error: the check failed. It got no answer, or the package
 // failed after the answer came
 export type HealthCheckResult = 'valid' | 'invalid' | 'error';
+// The error.type of a failed check that the package made itself and gives a name (#210)
+export type HealthCheckErrorType = 'MDC_CHECK_TIMEOUT';
 
 // One finished health check of a node
 export interface IHealthCheckMetricOptions {
@@ -60,6 +62,9 @@ export interface IHealthCheckMetricOptions {
     // what a check with the result error failed with, as PoolStatus reduced it. A code or an
     // errno is there only when it came from mysql2, the socket or the server
     checkError?: INodeCheckError,
+    // the name of a failure the package made itself: a check that ran into its own time
+    // limit (#210). error.type when checkError has no code
+    errorType?: HealthCheckErrorType,
     // the name of the cluster of the node. Not set: the name of Metrics.init
     clusterName?: string,
     // false: the point has no server.address and server.port (#160). Not set: true

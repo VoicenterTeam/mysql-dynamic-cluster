@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A health check that runs into its own time limit is recorded with `error.type` `MDC_CHECK_TIMEOUT`** (#210). On `mysql_dynamic_cluster.health_check.duration` it had `_OTHER`, the value for errors with no name, so a dashboard showed every node of a cluster that was out as `error _OTHER`. A dashboard or alert that filters on `_OTHER` for timeouts needs the new value. `_OTHER` stays for the other failures the package makes itself. The name is on the metric alone: `checkError` of the node stays empty for the timeout, and the error that `pool_check_failed` listeners get still has no `code`.
+
 ## 4.3.2 (2026-12-17)
 
 The same code as 4.3.2-rc.1, which vc-dal tested with its whole test suite, its MySQL contract suite and its three-node Galera contract suite. vc-dal always sets a database, uses neither the Redis cache nor cluster hashing, and disconnects each cluster once, so those runs cover none of the fixes below. The tests of this repo do.

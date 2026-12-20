@@ -162,8 +162,9 @@ class Metrics {
             attributes[MetricAttributes.healthCheckResult] = options.result;
             if (options.result === 'error') {
                 const { code, errno } = options.checkError || {};
-                // the reduced error has a code only when mysql2, the socket or the server made it
-                attributes[MetricAttributes.errorType] = code || '_OTHER';
+                // the reduced error has a code only when mysql2, the socket or the server made
+                // it. Of the failures the package made, the timeout of the check has a name
+                attributes[MetricAttributes.errorType] = code || options.errorType || '_OTHER';
                 const status = Metrics._serverErrno(errno);
                 if (status) attributes[MetricAttributes.dbStatusCode] = status;
             }

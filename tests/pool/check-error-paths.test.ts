@@ -209,6 +209,8 @@ describe('a health check that runs out of time', () => {
         await checking;
         pool.status.stopTimerCheck();
         expect(failed.map(error => error.message)).toEqual(['Status check timeout']);
+        // the name of the timeout is for the metric alone (#210)
+        expect(failed[0].code).toBeUndefined();
         expect(pool.checkError).toStrictEqual({});
     });
 
