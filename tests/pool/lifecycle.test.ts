@@ -81,7 +81,8 @@ beforeEach(() => {
 afterEach(() => jest.useRealTimers());
 
 describe('a disconnect() during the check of a connect()', () => {
-    // The node passed before, so it is still valid when the late check comes back
+    // The node passed before. A reconnect starts it not valid until a check of it passes
+    // (#61), and the late check comes back to a run that is over
     it('of a reconnect: no pool_connected after the pool_disconnected', async () => {
         const pool = makePool();
         await pool.connect();
@@ -94,8 +95,8 @@ describe('a disconnect() during the check of a connect()', () => {
         pool.disconnect();
         status.resolve([]);
 
-        // it still resolves: the node kept its validity, as before 4.1.1
-        await expect(connecting).resolves.toBeUndefined();
+        // it rejects, as a first connect() cut short does: no check of it passed
+        await expect(connecting).rejects.toThrow('is not valid');
         expect(events).toEqual(['connected', 'disconnected', 'disconnected']);
     });
 

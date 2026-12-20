@@ -284,13 +284,13 @@ describe('checkError of a pool over connect() and disconnect()', () => {
         expect(pool.checkError).toBeUndefined();
     });
 
-    // one failed check does not take a valid pool out, so the second connect() resolves
-    it('is set on a pool whose connect() passes on an earlier validity', async () => {
+    // a reconnect starts the pool not valid until a check of it passes (#61)
+    it('is set on a pool that was valid before and whose reconnect failed', async () => {
         const pool = answering(makePool(), [], accessDenied());
         await pool.connect();
         pool.disconnect();
 
-        await expect(pool.connect()).resolves.toBeUndefined();
+        await expect(pool.connect()).rejects.toThrow('is not valid');
         expect(pool.checkError).toStrictEqual(DENIED);
         pool.disconnect();
     });

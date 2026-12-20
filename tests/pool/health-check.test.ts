@@ -836,6 +836,17 @@ describe('health check with a healthCheck block: the first pass after connect()'
         expect(valid()).toBe(true);
     });
 
+    // nothing of the state before the disconnect() counts (#61)
+    it('a node that was up is down when the check of a new connect() failed', async () => {
+        const node = await reconnected('P', 'R P');
+        expect(valid()).toBe(false);
+        expect((await cluster.ready)[0].ok).toBe(false);
+
+        await nextCheck(node);
+
+        expect(valid()).toBe(true);
+    });
+
     it('a node a refusal took down is up with the one pass of a new connect()', async () => {
         await reconnected('P D', 'P');
 
@@ -889,10 +900,12 @@ describe('health check with a healthCheck block: the first pass after connect()'
         expect([before, askedAt(node)]).toEqual([3, [0, 5000, 5000, 65000]]);
     });
 
-    it('a failed check from before the disconnect() does not count after it', async () => {
-        // one failed check, then the new connect(): its check fails too, the first of two
+    // Up to 4.3.2 it showed that a failed check from before the disconnect() did not count
+    // after it. A reconnect now starts the node not valid (#61), so that count cannot show
+    it('a node whose reconnect checks fail stays down', async () => {
+        // one failed check, then the new connect(): its check fails too, and the next one
         const node = await reconnected('P R', 'R R');
-        expect(valid()).toBe(true);
+        expect(valid()).toBe(false);
 
         await nextCheck(node);
 

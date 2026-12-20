@@ -1604,19 +1604,23 @@ describe('passive health: a node that is down already', () => {
         expect([valid(), changes()]).toEqual([true, [up1]]);
     });
 
-    it('a node up from before a new connect() goes down, its first pass is enough', async () => {
-        const node = fakeNode([PASS, REFUSED, REFUSED, PASS]);
-        await start({ healthCheck: { rise: 3 } });
-        await cluster.disconnect();
-        await connect();
-        // the check of the new connect() failed, the first of two: still up
-        const before = valid();
-        await failed(direct());
-        const atOnce = valid();
-        await pass(0);
+    // A reconnect starts the node not valid until a check of it passes (#61): the failed
+    // check of the new connect() leaves it down, passive health has nothing to take down,
+    // and the first pass since that connect() brings it up, whatever rise is
+    it('a node up from before a new connect() whose check failed is up with its first pass',
+        async () => {
+            // the connect(), the new connect(), the call of the app, the next check
+            const node = fakeNode([PASS, REFUSED, REFUSED, PASS]);
+            await start({ healthCheck: { rise: 3 } });
+            await cluster.disconnect();
+            await connect();
+            const before = valid();
+            await failed(direct());
+            const atOnce = valid();
+            await pass(5000);
 
-        expect([before, atOnce, valid(), node.asked.length]).toEqual([true, false, true, 4]);
-    });
+            expect([before, atOnce, valid(), node.asked.length]).toEqual([false, false, true, 4]);
+        });
 });
 
 describe('passive health: one check between two checks of the timer', () => {
@@ -2021,13 +2025,18 @@ describe('passive health: disconnect() and a new connect()', () => {
         expect(valid()).toBe(true);
     });
 
-    it('a new connect() forgets a lost connection from before the disconnect()', async () => {
-        const { node } = await hit(RESET, 'query', { fall: 3 }, [REFUSED, 'hang']);
+    // The check of the new connect() passes, the next one fails: the first of three. Up to
+    // 4.3.2 it showed that a lost connection from before did not decide a failed check of the
+    // new connect(). Now that check leaves the node down by itself (#61), and a pass forgets
+    // the lost connection anyway, so that cannot show
+    it('after a new connect() that passed, a failed check is the first of fall', async () => {
+        // after the lost call: the check of the new connect(), then the next check
+        const { node } = await hit(RESET, 'query', { fall: 3 }, [PASS, REFUSED]);
         await cluster.disconnect();
         await connect();
+        await pass(5000);
 
-        // the check of the new connect() failed: the first of three, so the node stays up
-        expect([valid(), askedAt(node)]).toEqual([true, [0, 1000, 1000]]);
+        expect([valid(), askedAt(node)]).toEqual([true, [0, 1000, 1000, 6000]]);
     });
 
     it('after a new connect() a lost connection starts a check again', async () => {

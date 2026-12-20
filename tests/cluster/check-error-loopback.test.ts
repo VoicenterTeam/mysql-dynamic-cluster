@@ -382,16 +382,16 @@ describe('checkError over the life of a node', () => {
         expect('checkError' in cluster.nodes()[0]).toBe(false);
     });
 
-    // The node passed, one later check failed and left it valid, and it was disconnected. The
-    // next connect() is cut short, so no check of it is recorded. It still passes, as it did
-    // before: the node kept its validity. Its result must not show the error of the old check
-    it('is not on a passed result when it comes from before the last disconnect()', async () => {
+    // The node passed, and one later check failed and left it valid. A second connect() with
+    // no disconnect() keeps that state (#61), and a disconnect() cuts it short, so no check of
+    // it is recorded. It passes on the state from before. Its result must not show the error
+    // of the old check
+    it('is not on a passed result when it comes from before the connect()', async () => {
         const server = await listen('accepts');
         const cluster = makeCluster([server.port]);
         await connectOf(cluster);
         server.become('refuses the query');
         await cluster.pools[0].status.checkStatus();
-        await cluster.disconnect();
         const connecting = connectOf(cluster);
         await disconnectFinally(cluster);
         await connecting;

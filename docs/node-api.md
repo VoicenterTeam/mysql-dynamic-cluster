@@ -774,9 +774,11 @@ still created, its first check fails, and that check sets `checkError`.
   block is the exception when the server refused the login of the check: it is out with
   that one check. See
   [A login or account refusal](subsystems/health-and-scoring.md#a-login-or-account-refusal).
-- `disconnect()` does not clear it, as it does not clear `isValid`. After `disconnect()`,
-  `nodes()` still shows the error of the last check. A later `connect()` keeps it until its
-  first check ends. That check sets it or clears it.
+- `disconnect()` does not clear it, nor `isValid`. After `disconnect()`, `nodes()` still
+  shows the error and the state of the last check. A later `connect()` keeps the error until
+  its first check ends, and that check sets it or clears it. The node is not valid from the
+  start of that `connect()`, before the server is asked for its version, until a check of it
+  passes (#61). Up to 4.3.2 it kept `isValid` over one failed check of the new `connect()`.
 
 ### How old it is
 
@@ -807,11 +809,12 @@ and of no other check. It does not change later. For the state of a node now, re
   answered. The cluster logs the second case at `debug`, with the message
   `The connect of a node ended without a recorded health check, its result gets an empty
   checkError` and the fields `nodeId` and `pool`.
-- A result with `ok: true` has no `checkError`, with one exception. A node that was valid
-  before a `disconnect()` keeps `isValid` over one failed check, so its next connect can pass
-  though its first check failed. That result has `ok: true` and the `checkError` of that
-  check. A passed result never shows the error of an earlier check. When the check of its
-  connect never ended, it has none.
+- A result with `ok: true` has no `checkError`, with one exception. A second `connect()`
+  with no `disconnect()` in between keeps the state of the node, so a node that was valid
+  passes it though its check failed. That result has `ok: true` and the `checkError` of that
+  check, or none when its check never ended. After a `disconnect()` a connect passes only when
+  a check of it passed (#61). Up to 4.3.2 a node that was valid before the `disconnect()`
+  passed its next connect the same way.
 
 ### What a timeout gives
 

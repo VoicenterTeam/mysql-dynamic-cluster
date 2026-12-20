@@ -1722,13 +1722,21 @@ value itself when it is not an error, and `unreadable error` for a value
 that cannot be turned into text. A dropped check and a restart are logged
 at `debug`.
 
-`disconnect()` does not reset `isValid`, the failure count or `checkError`.
-They keep their last values until the first check of the next `connect()`
-ends. For a node with a `healthCheck` block `isValid` and `checkError` are
-kept the same way. Its two runs and the mark of the first pass are not:
-`startTimerCheck()` sets them back, so the first pass of the new `connect()`
-brings such a node up by itself, and a failed check from before the
-`disconnect()` no longer counts.
+`disconnect()` does not reset `isValid`, the failure count or `checkError`,
+so `nodes()` shows them as the last check left them. The next `connect()`
+sets `isValid` to `false` in `connecting()`, at its start, before it asks
+the server for its version: the node is not valid until a check of that
+`connect()` passes, also when it was valid before (#61). Up to 4.3.2 it
+kept `isValid` over one failed check, so a `connect()` to a node that had
+gone down could pass, and queries could be sent to it until the second
+failed check. Each reconnect of a node with a `healthCheck` block logs the
+`first_pass` line when its check passes, and `node.valid` reads `0` until
+then. A second `connect()`
+with no `disconnect()` in between keeps the state, and the node with it.
+`checkError` keeps its value until the first check of the next `connect()`
+ends. For a node with a `healthCheck` block the two runs and the mark of
+the first pass are set back as well, so the first pass of the new
+`connect()` brings such a node up by itself.
 
 ## `Validator`
 

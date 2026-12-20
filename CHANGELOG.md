@@ -10,6 +10,13 @@
 
 - **A health check that runs into its own time limit is recorded with `error.type` `MDC_CHECK_TIMEOUT`** (#210). On `mysql_dynamic_cluster.health_check.duration` it had `_OTHER`, the value for errors with no name, so a dashboard showed every node of a cluster that was out as `error _OTHER`. A dashboard or alert that filters on `_OTHER` for timeouts needs the new value. `_OTHER` stays for the other failures the package makes itself. The name is on the metric alone: `checkError` of the node stays empty for the timeout, and the error that `pool_check_failed` listeners get still has no `code`.
 
+### Fixed
+
+- **A reconnect does not take a node that went down as up** (#61). After `disconnect()`, the next `connect()` starts each node as not valid until a check of that `connect()` passes. It is not valid from the start of that `connect()`, before the server is asked for its version. Up to 4.3.2 a node that was valid before kept its state over one failed check: its `connect()` passed, `ready` and `firstReady` said `ok: true`, `pool_connected` came, and queries could be sent to it until its second failed check. A second `connect()` with no `disconnect()` in between keeps the state, as before.
+  - A `connect()` of a pool that a `disconnect()` cuts short now rejects for such a node too, as it already did for a node that was never valid. Its `ready` result has `ok: false`.
+  - `nodes()` after `disconnect()` still shows the state of the last check, until the next `connect()`.
+  - From the start of a reconnect until a check of it passes, `node.valid` reads `0`, and a node with a `healthCheck` block logs its `first_pass` line when that check passes.
+
 ## 4.3.2 (2026-12-17)
 
 The same code as 4.3.2-rc.1, which vc-dal tested with its whole test suite, its MySQL contract suite and its three-node Galera contract suite. vc-dal always sets a database, uses neither the Redis cache nor cluster hashing, and disconnects each cluster once, so those runs cover none of the fixes below. The tests of this repo do.

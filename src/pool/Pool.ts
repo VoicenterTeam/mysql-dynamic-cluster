@@ -200,6 +200,8 @@ export class Pool {
      */
     public async connect(outcome: ICheckOutcome = {}) {
         this._disconnected = false;
+        // after a disconnect(), not valid from here until a check of this connect() passes
+        this.status.connecting();
         const attempt = this._newAttempt(outcome);
         // flags of the settings are used as they are. Without them the server decides
         const flags = this._flags === undefined ? await this._flagsFromServer() : this._flags;

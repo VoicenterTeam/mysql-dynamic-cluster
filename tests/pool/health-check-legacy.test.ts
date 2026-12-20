@@ -523,7 +523,9 @@ describe('legacy health check: what a node keeps over disconnect() and connect()
         expect(waits(node)).toEqual(wanted);
     });
 
-    it('a failed check from before still counts: the next one takes the node out', async () => {
+    // Up to 4.3.2 it showed that a failed check from before counted after the reconnect. A
+    // reconnect now starts the node not valid (#61), so that count cannot show
+    it('a failed check of the reconnect leaves the node out', async () => {
         const node = fakeNode([PASS, 'refused']);
         await start(DEFAULTS);
         await nextCheck(node);
@@ -535,7 +537,9 @@ describe('legacy health check: what a node keeps over disconnect() and connect()
         expect(valid()).toBe(false);
     });
 
-    it('a valid node stays valid over the disconnect and after one failed check', async () => {
+    // nodes() keeps the state over the disconnect(). A reconnect starts the node not valid
+    // until a check of it passes (#61)
+    it('a valid node stays valid over the disconnect, not after a failed reconnect', async () => {
         const node = fakeNode([PASS, 'refused']);
         await start(DEFAULTS);
         await cluster.disconnect();
@@ -543,9 +547,9 @@ describe('legacy health check: what a node keeps over disconnect() and connect()
 
         await connect();
 
-        // the check of the second connect() failed, and it is the first failure
+        // the check of the second connect() failed, its first failure
         expect(node.asked).toHaveLength(2);
-        expect(valid()).toBe(true);
+        expect(valid()).toBe(false);
     });
 });
 

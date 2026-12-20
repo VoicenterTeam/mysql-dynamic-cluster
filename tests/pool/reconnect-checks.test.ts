@@ -55,6 +55,51 @@ describe('a pool that is connected, disconnected and connected again', () => {
         pool.disconnect();
     });
 
+    // a valid node keeps nothing of that over a disconnect() (#61)
+    it('is not valid after a reconnect whose first check fails, and connect() rejects',
+        async () => {
+            const pool = makePool();
+            await pool.connect();
+            pool.disconnect();
+
+            pool.query.mockRejectedValueOnce(Object.assign(new Error('refused'),
+                { code: 'ECONNREFUSED', errno: -111 }));
+            await expect(pool.connect()).rejects.toThrow('is not valid');
+            expect(pool.status.isValid).toBe(false);
+            pool.disconnect();
+        });
+
+    // with no flags set, a connect() asks the server for its version first: the node is not
+    // valid from the start of the reconnect, not from its check on
+    it('is not valid while a reconnect asks the server for its version', async () => {
+        const pool = makePool();
+        await pool.connect();
+        pool.disconnect();
+        pool._flags = undefined;
+        pool._flagsFromServer = () => new Promise(() => undefined);
+
+        pool.connect();
+        await Promise.resolve();
+        expect(pool.status.isValid).toBe(false);
+        pool.disconnect();
+    });
+
+    // a second connect() without a disconnect() takes no valid node out while its check is out
+    it('stays valid while the check of a second connect() is out', async () => {
+        const pool = makePool();
+        await pool.connect();
+        let answer: (rows: object[]) => void = () => undefined;
+        pool.query.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+
+        const second = pool.connect();
+        await Promise.resolve();
+        expect(pool.status.isValid).toBe(true);
+        answer([]);
+        await second;
+        expect(pool.status.isValid).toBe(true);
+        pool.disconnect();
+    });
+
     it('runs one check loop after two connects without a disconnect', async () => {
         const pool = makePool();
         await pool.connect();

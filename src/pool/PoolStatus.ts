@@ -166,14 +166,26 @@ export class PoolStatus {
     }
 
     /**
+     * A connect() of the pool begins, before it asks the server for its version. After a
+     * disconnect() the node is not valid until a check of this connect() passes, so a node
+     * that went down is not taken as up for one more check (#61). A second connect() with no
+     * disconnect() in between keeps the state, and the node with it. The field is set as it
+     * is: no line is logged, and no request that waits is failed
+     */
+    public connecting(): void {
+        if (!this.active) this._isValid = false;
+    }
+
+    /**
      * Mark the status active and let the check timer run again after stopTimerCheck().
      * The pool calls it when it connects, before its first check. It starts no check itself
      */
     public startTimerCheck() {
         this.active = true;
         // With a healthCheck block a connect() starts both runs again, and its first pass
-        // brings the node up by itself, see _upAfter(). The legacy check keeps its count
-        // of failed checks over a disconnect()
+        // brings the node up by itself, see _upAfter(). The legacy check keeps its count of
+        // failed checks over a disconnect(). Since #61 no caller can tell either count from
+        // before: a reconnect starts the node not valid, see connecting()
         if (this._healthCheck) {
             this._failedChecks = 0;
             // for a state that reads clean, no more: the first pass brings the node up
