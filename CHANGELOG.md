@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.4.0-rc.1 (2026-12-21)
 
 ### Breaking changes
 
