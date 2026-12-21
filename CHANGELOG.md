@@ -1,6 +1,8 @@
 # Changelog
 
-## 4.4.0-rc.1 (2026-12-21)
+## 4.4.0 (2026-12-21)
+
+The same code as 4.4.0-rc.1. vc-dal tested it with its whole test suite and its three-node Galera contract suite, all green. Its MySQL contract suite passed but for one row that counts the statements a call sent, which now sees the session probe of #48. vc-dal has a fix for that row on a branch.
 
 ### Breaking changes
 
