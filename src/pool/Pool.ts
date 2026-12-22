@@ -10,7 +10,7 @@ import { PoolStatus } from './PoolStatus'
 import Metrics from "../metrics/Metrics";
 import {
     IAbortOutcome, IAttemptTiming, ICheckOutcome, IQueryOptions, IQueryOutcome, QueryResult,
-    QueryValues, ILentConnection, ILentOutcome, IWithConnectionOptions
+    QueryValues, ILentConnection, ILentOutcome, IWithConnectionOptions, KillResult
 } from "../types/PoolInterfaces";
 import Events from "../utils/Events";
 import { IHealthCheck, IMixedPoolSettings } from "../types/PoolSettingsInterfaces";
@@ -49,6 +49,13 @@ export interface IPoolCall {
     timing?: IAttemptTiming
 }
 
+// The bound of the KILL QUERY of killOnAbort, in ms (#219): the timeout of the call, at most
+// this, and this for a call with none. A node that does not answer a login and a KILL in it is
+// taken as gone
+const KILL_BOUND = 10000;
+// what MySQL answers a KILL of a thread it does not have
+const ER_NO_SUCH_THREAD = 1094;
+
 // AKA galera node
 export class Pool {
     private readonly _status: PoolStatus;
@@ -80,6 +87,10 @@ export class Pool {
     private readonly _redisFactor: number;
     private readonly _redisExpire: number;
     private readonly _flags?: string | string[];
+    // the flags option of the last connect(), for the connection of a KILL QUERY (#219)
+    private _flagsOption: { flags?: string[] } = {};
+    // the KILL QUERY of killOnAbort that are out: disconnect() ends each as failed (#219)
+    private readonly _kills = new Set<() => void>();
     // mysql2's timezone of every connection to this node, the one of the cluster. Left out
     // of the options when not set, so mysql2 keeps its 'local'
     private readonly _timezone?: string;
@@ -215,6 +226,7 @@ export class Pool {
         this._logger.debug("Creating pool in host: " + this.host, flagsMeta);
         // left out when unset, so mysql2 keeps its default flags. mysql2 takes a string too
         const flagsOption = flags === undefined ? {} : { flags: flags as string[] };
+        this._flagsOption = flagsOption;
         this._pool = mysql.createPool({
             ...this._connectionOptions(),
             connectionLimit: this.connectionLimit,
@@ -401,6 +413,8 @@ export class Pool {
         this._probe = undefined;
         this._check?.close();
         this._check = undefined;
+        // a KILL QUERY of killOnAbort that is out ends as failed, so its call settles now
+        [...this._kills].forEach(cancel => cancel());
         if (this._pool && this._pool !== this._ended) {
             const pool = this._pool;
             this._ended = pool;
@@ -527,6 +541,9 @@ export class Pool {
                 settled = true;
                 outcome.aborted = true;
                 stopListening();
+                // the server thread of a statement that went out, read before its connection
+                // goes: killOnAbort ends it on the server too (#219)
+                const thread = queryOptions.killOnAbort && outcome.sent ? held?.threadId : null;
                 try {
                     this._borrow.drop(held);
                 } catch (thrown) {
@@ -534,7 +551,16 @@ export class Pool {
                         "connection of an aborted query", { nodeId: this.id, pool: this.name,
                         error: thrown?.message || thrown });
                 }
-                abort(abortReason(signal));
+                const reason = abortReason(signal);
+                if (typeof thread !== 'number') return abort(reason);
+                timing.step = 'kill';
+                timing.enter?.('kill');
+                const bound = Math.min(
+                    Pool._withinTimer(queryOptions.timeout) || KILL_BOUND, KILL_BOUND);
+                this._killQuery(thread, bound).then(result => {
+                    timing.kill = result;
+                    abort(reason);
+                });
             };
 
             // The borrow takes the connection, probes it after idle, resets it when dirty,
@@ -620,6 +646,58 @@ export class Pool {
                 fail(error);
             })
         })
+    }
+
+    /**
+     * Send KILL QUERY for a thread of this node, on a connection of its own outside the pool and
+     * its limit, with the settings and the flags of the pool (#219). The statement of that
+     * thread stops, and rolls back, unless it had ended. Never rejects
+     * @param thread the thread id of the connection whose statement is to stop
+     * @param bound ms for the login and the KILL together
+     * @returns killed: the server answered OK. gone: 1094, no such thread, so the statement
+     * had ended. timed out: no answer within the bound. failed: the login or the KILL failed
+     * @private
+     */
+    private _killQuery(thread: number, bound: number): Promise<KillResult> {
+        return new Promise(resolve => {
+            let connection: mysql.Connection | undefined;
+            let done = false;
+            const finish = (result: KillResult) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                this._kills.delete(cancel);
+                try {
+                    // a connection that answered goes with COM_QUIT, any other without it
+                    if (result === 'killed' || result === 'gone') connection?.end(() => undefined);
+                    else connection?.destroy();
+                } catch {
+                    // it is gone already
+                }
+                this._logger.info("Pool " + this.name + ": KILL QUERY for the statement of an " +
+                    "aborted call: " + result,
+                    { pool: this.name, nodeId: this.id, thread, result });
+                resolve(result);
+            };
+            const timer = setTimeout(() => finish('timed out'), bound);
+            const cancel = () => finish('failed');
+            this._kills.add(cancel);
+            // the app disconnected the pool, and a statement that was out ran on: no new login
+            if (this._disconnected) return finish('failed');
+            try {
+                connection = mysql.createConnection({
+                    ...this._connectionOptions(), ...this._flagsOption, connectTimeout: bound
+                });
+                // a failed login comes here and to the callback below: the first one counts
+                connection.on('error', () => finish('failed'));
+                connection.query({ sql: 'KILL QUERY ' + Math.trunc(thread) }, error => {
+                    if (!error) return finish('killed');
+                    finish(error.errno === ER_NO_SUCH_THREAD ? 'gone' : 'failed');
+                });
+            } catch {
+                finish('failed');
+            }
+        });
     }
 
     /**

@@ -67,13 +67,27 @@ export interface IQueryOptions {
     // when the step or the node differs from the last call. Not called for a Redis hit, a call
     // refused before any node, or after the call settled. A throw in it, and the rejection of a
     // promise it returns, is logged once per call and changes nothing
-    onStep?: (step: QueryStep, nodeId: number) => void
+    onStep?: (step: QueryStep, nodeId: number) => void,
+    // With a signal only (#219). When it aborts after the statement was sent, the pool sends
+    // KILL QUERY for it on a connection of its own to the same node, and the call settles once
+    // the kill answered, failed, or ran out of the timeout of the call, at most 10 s: step
+    // 'kill', and `kill` in onTiming. The server answers once it marked the statement to stop.
+    // The call still rejects with the reason of the signal as it is. A write may have run
+    // before the kill. Without it, as before: the call settles at once, and the server runs
+    // the statement on
+    killOnAbort?: boolean
 }
 
 // Where an attempt of a query ended: waiting for a connection of the pool, in mysql2's queue
 // or while a new connection opened (queue), the ping of an idle connection (probe), the reset,
-// USE or DO 0 before the statement (prepare), or after the statement was sent (statement)
-export type QueryStep = 'queue' | 'probe' | 'prepare' | 'statement';
+// USE or session probe before the statement (prepare), after the statement was sent
+// (statement), or the KILL QUERY of killOnAbort after an abort (kill)
+export type QueryStep = 'queue' | 'probe' | 'prepare' | 'statement' | 'kill';
+
+// How the KILL QUERY of killOnAbort ended (#219): killed, the server answered it. gone, the
+// server had no such thread any more, so the statement had ended. timed out, no answer within
+// the bound. failed, no connection to the node opened, or the KILL failed
+export type KillResult = 'killed' | 'gone' | 'timed out' | 'failed';
 
 // What the onTiming option of a query gets
 export interface IQueryTiming {
@@ -83,7 +97,9 @@ export interface IQueryTiming {
     // with a fraction: it comes from a monotonic clock
     queuedMs: number,
     // the node of the last attempt
-    nodeId: number
+    nodeId: number,
+    // how the KILL QUERY of killOnAbort ended, when the last attempt sent one
+    kill?: KillResult
 }
 
 // How far one Pool.query() call got. The caller hands in an empty object and the pool fills
@@ -105,7 +121,9 @@ export interface IAttemptTiming {
     queuedMs?: number,
     // set by the cluster for a query with onStep only: the pool and the borrow call it as the
     // call enters a step. It never throws
-    enter?: (step: QueryStep) => void
+    enter?: (step: QueryStep) => void,
+    // how the KILL QUERY of killOnAbort ended, set by the pool when it sent one
+    kill?: KillResult
 }
 
 // How the health check of one connect() ended. The caller of Pool.connect() hands in an empty

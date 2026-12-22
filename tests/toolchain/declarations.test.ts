@@ -236,15 +236,17 @@ describe('the declarations of the built package', () => {
         expect(errors[0]).toMatch(new RegExp('^2339 .*' + field));
     });
 
-    // the timing of a query (#122): the two types, and onTiming typed with them
+    // the timing of a query (#122): the types, and onTiming typed with them. The step kill and
+    // the field kill came with killOnAbort (#219)
     it('export the types of onTiming', () => {
         const timed = app + `
-import type { IQueryTiming, QueryStep } from './index';
+import type { IQueryTiming, KillResult, QueryStep } from './index';
 
 export const timingTypes: [
-    Same<QueryStep, 'queue' | 'probe' | 'prepare' | 'statement'>,
-    Same<IQueryTiming, { step: QueryStep; queuedMs: number; nodeId: number }>
-] = [true, true];
+    Same<QueryStep, 'queue' | 'probe' | 'prepare' | 'statement' | 'kill'>,
+    Same<KillResult, 'killed' | 'gone' | 'timed out' | 'failed'>,
+    Same<IQueryTiming, { step: QueryStep; queuedMs: number; nodeId: number; kill?: KillResult }>
+] = [true, true, true];
 export const told = cluster.query('SELECT 1', undefined, {
     onTiming: (timing: IQueryTiming) => console.log(timing.step, timing.queuedMs)
 });

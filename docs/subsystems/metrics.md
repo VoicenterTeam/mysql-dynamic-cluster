@@ -104,7 +104,8 @@ option of a query gets, per attempt, see
 
 - `mysql_dynamic_cluster.attempt.step` on
   `mysql_dynamic_cluster.operation.duration` is the step the attempt ended
-  in: `queue`, `probe`, `prepare` or `statement`. A failed attempt has
+  in: `queue`, `probe`, `prepare`, `statement`, or `kill` for one that sent
+  the `KILL QUERY` of `killOnAbort` (#219). A failed attempt has
   it next to `error.type`, and a successful one has `statement`.
 - `mysql_dynamic_cluster.connection.wait_time` has one record per attempt:
   the time in seconds it waited for a connection, in mysql2's queue or while
@@ -350,7 +351,7 @@ to look.
 | `db.client.connection.pool.name` | Pool `name` setting, `host:port` by default. With `metrics.serverAttributes: false` the `id` of a host without a `name`. | operation, connection, wait, health check, node |
 | `db.client.connection.state` | `idle` or `used` | connection count |
 | `mysql_dynamic_cluster.cluster.name` | `clusterName` setting of the cluster that records, see [Two clusters in one process](#two-clusters-in-one-process) | all ten |
-| `mysql_dynamic_cluster.attempt.step` | `queue`, `probe`, `prepare` or `statement`: where an attempt of `Pool.query` ended. Left out for the other attempts. | operation |
+| `mysql_dynamic_cluster.attempt.step` | `queue`, `probe`, `prepare`, `statement` or `kill` (#219): where an attempt of `Pool.query` ended. Left out for the other attempts. | operation |
 | `mysql_dynamic_cluster.health_check.result` | `valid`, `invalid` or `error` | health check |
 | `mysql_dynamic_cluster.service.name` | `serviceName` of the query, or the `serviceId` as text. Left out for queries without a service. | operation, query |
 | `mysql_dynamic_cluster.result.source` | `pool`, `cache` or `stale_cache`. Left out when the query failed. | query |

@@ -480,7 +480,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `database` | the one of the pool | The database the connection is on when `fn` gets it. With none here and none for the pool no `USE` is sent: `fn` gets the connection on the database an earlier caller left it on, or on none (#186). Pass `database` there, or write `schema.table`. |
 | `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
 
-There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
+There is no `onTiming`, `onStep`, `killOnAbort` or `redis` option. Nothing of `withConnection()` is cached.
 
 ### Which node of withConnection
 

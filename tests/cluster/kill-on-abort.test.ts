@@ -1,0 +1,398 @@
+import mysql from 'mysql2';
+import { AddressInfo } from 'net';
+import { createPoolCluster } from '../../index';
+
+// The killOnAbort option of query() and execute() (#219), against the real mysql2 and mysql2's
+// own server class on the loopback interface. When the signal aborts after the statement went
+// out, the pool destroys the connection of the call, sends KILL QUERY with its thread id on a
+// connection of its own to the same node, and settles the call once the kill is over
+const COM_CHANGE_USER = 0x11;
+const COM_RESET_CONNECTION = 0x1f;
+const LONG = 600000;
+const AUTOCOMMIT = 2;
+// a database other than the one of the pools: a query on it sends USE first
+const OTHER = 'other';
+// the statement of the app
+const APP_SQL = 'SELECT 1 FROM t';
+// how long the node takes to answer a KILL
+const KILL_TAKES = 300;
+
+// loopback only: a hang here is a bug, not a slow network
+jest.setTimeout(20000);
+
+const closers: (() => void)[] = [];
+afterAll(() => closers.forEach(close => close()));
+
+// mysql2's server class does not count the packets of a client command and says so on stderr.
+// Only that line is dropped. Each test sets it again: the spies of a test are restored after it
+const consoleError = console.error;
+beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        if (!String(args[0]).includes('got packets out of order')) consoleError(...args);
+    });
+});
+afterEach(() => jest.restoreAllMocks());
+
+const column = (name: string) => ({
+    catalog: 'def', schema: '', table: '', orgTable: '', name, orgName: '',
+    characterSet: 33, columnLength: 384, columnType: 253, flags: 0, decimals: 0
+});
+const status = [
+    { Variable_name: 'wsrep_ready', Value: 'ON' },
+    { Variable_name: 'wsrep_local_state_comment', Value: 'Synced' },
+    { Variable_name: 'Threads_running', Value: '1' },
+    { Variable_name: 'Connections', Value: '1' },
+    { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
+];
+// The answer to a prepare of the protocol: a statement with no columns and no parameters
+const prepareOk = (statementId: number) => {
+    const buffer = Buffer.alloc(16);
+    buffer.writeUInt32LE(statementId, 5);
+    return {
+        buffer,
+        length: () => buffer.length,
+        writeHeader: (sequenceId: number) => {
+            buffer.writeUIntLE(buffer.length - 4, 0, 3);
+            buffer[3] = sequenceId;
+        }
+    };
+};
+
+// What the node does with a KILL QUERY
+type Kill = 'answers' | 'has no such thread' | 'never answers';
+
+interface INode {
+    port: number,
+    // what it does with the USE of a connection and with a KILL from now on
+    ignoreUse: () => void,
+    kill: (next: Kill) => void,
+    // a new connection is refused from now on. The open ones stay
+    stop: () => void,
+    // the thread id of the connection that got the statement of the app, once one did
+    statementThread: () => number | undefined,
+    // whether a USE came in
+    used: () => boolean,
+    // every KILL QUERY the node got, with the thread id of the connection it came on
+    kills: () => { sql: string, from: number }[],
+    // the thread ids of the connections the client closed
+    closed: () => number[]
+}
+
+const listen = async (): Promise<INode> => {
+    const server: any = (mysql as any).createServer();
+    const opened: any[] = [];
+    const kills: { sql: string, from: number }[] = [];
+    const closed: number[] = [];
+    let statementThread: number | undefined;
+    let ignoreUse = false;
+    let used = false;
+    let kill: Kill = 'answers';
+    let listening = true;
+    let statements = 0;
+    const ok = (connection: any) => {
+        connection.sequenceId = 1;
+        connection.writeOk({ affectedRows: 0, serverStatus: AUTOCOMMIT });
+    };
+    closers.push(() => {
+        if (listening) server.close();
+        opened.forEach(connection => connection.stream.destroy());
+    });
+    server.on('connection', (connection: any) => {
+        opened.push(connection);
+        const thread = opened.length;
+        connection.on('error', () => undefined);
+        connection.stream.on('close', () => closed.push(thread));
+        connection.serverHandshake({
+            protocolVersion: 10,
+            serverVersion: '8.0.36',
+            connectionId: thread,
+            statusFlags: AUTOCOMMIT,
+            characterSet: 8,
+            capabilityFlags: 0x00ffffff,
+            authCallback: (_params: object, done: (err: null) => void) => done(null)
+        });
+        connection.on('packet', (_packet: object, known: boolean, code: number) => {
+            if (known || (code !== COM_CHANGE_USER && code !== COM_RESET_CONNECTION)) return;
+            ok(connection);
+        });
+        // the statement of the app never gets an answer: it runs until it is killed
+        const statement = () => {
+            statementThread = thread;
+        };
+        connection.on('stmt_prepare', () => {
+            connection.sequenceId = 1;
+            connection.writePacket(prepareOk(++statements));
+        });
+        connection.on('stmt_execute', statement);
+        connection.on('query', (sql: string) => {
+            if (sql.startsWith('SHOW GLOBAL STATUS')) {
+                connection.sequenceId = 1;
+                return connection.writeTextResult(status,
+                    [column('Variable_name'), column('Value')]);
+            }
+            if (sql === APP_SQL) return statement();
+            if (sql.startsWith('USE ')) used = true;
+            if (sql.startsWith('USE ') && ignoreUse) return;
+            if (sql.startsWith('KILL QUERY')) {
+                kills.push({ sql, from: thread });
+                if (kill === 'never answers') return;
+                if (kill === 'has no such thread') {
+                    connection.sequenceId = 1;
+                    return connection.writeError({ message: 'Unknown thread id', code: 1094 });
+                }
+                return setTimeout(() => ok(connection), KILL_TAKES);
+            }
+            ok(connection);
+        });
+        connection.on('quit', () => connection.close());
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    return {
+        port: (server._server.address() as AddressInfo).port,
+        ignoreUse: () => { ignoreUse = true; },
+        kill: next => { kill = next; },
+        stop: () => {
+            if (listening) server.close();
+            listening = false;
+        },
+        statementThread: () => statementThread,
+        used: () => used,
+        closed: () => closed,
+        kills: () => kills
+    };
+};
+
+// Poll until `done` says yes, about 5 s at most
+const until = async (done: () => boolean, what: string): Promise<void> => {
+    for (let turn = 0; turn < 500 && !done(); turn++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    if (!done()) throw new Error('gave up waiting for ' + what);
+};
+
+const clusters: any[] = [];
+afterEach(() => clusters.splice(0).forEach(cluster => cluster.disconnect()));
+
+// One node. The health check asks on a connection of its own, and runs once, at connect()
+const connectCluster = async (node: INode): Promise<any> => {
+    const cluster: any = createPoolCluster({
+        clusterName: 'test',
+        hosts: [{ host: '127.0.0.1', port: node.port, id: 1 }],
+        defaultPoolSettings: {
+            user: 'u', password: 'p', database: 'd', flags: [],
+            healthCheck: { interval: LONG, passive: false }, idleCheckInterval: LONG
+        },
+        useClusterHashing: false,
+        logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+    } as any);
+    clusters.push(cluster);
+    await cluster.connect();
+    await cluster.ready;
+    return cluster;
+};
+
+// A call of the app that the test aborts once its statement went out. It tells when it
+// settled, the steps onStep was called with and what onTiming got
+const abortedCall = async (node: INode, cluster: any, options: object,
+    call: 'query' | 'execute' = 'query', aborts = () => node.statementThread() !== undefined) => {
+    const controller = new AbortController();
+    const steps: [string, number][] = [];
+    let timing: any;
+    let settledAt = 0;
+    const settled = cluster[call](APP_SQL, call === 'execute' ? [] : undefined, {
+        signal: controller.signal, redis: false, timeout: 3000,
+        onStep: (step: string, nodeId: number) => steps.push([step, nodeId]),
+        onTiming: (told: any) => { timing = told; },
+        ...options
+    }).then(() => 'resolved', (error: unknown) => error).finally(() => {
+        settledAt = Date.now();
+    });
+    await until(aborts, 'the moment to abort');
+    const reason = new Error('given up');
+    const abortedAt = Date.now();
+    controller.abort(reason);
+    const error = await settled;
+    return { error, reason, steps, timing, waited: settledAt - abortedAt };
+};
+
+describe('killOnAbort', () => {
+    it('sends KILL QUERY with the thread id of the call, on another connection, and settles ' +
+        'once it was answered', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, steps, timing, waited } =
+            await abortedCall(node, cluster, { killOnAbort: true });
+
+        expect(error).toBe(reason);
+        const thread = node.statementThread();
+        expect(node.kills()).toEqual([{ sql: `KILL QUERY ${thread}`, from: expect.any(Number) }]);
+        expect(node.kills()[0].from).not.toBe(thread);
+        expect(waited).toBeGreaterThanOrEqual(KILL_TAKES - 20);
+        expect(steps.slice(-2)).toEqual([['statement', 1], ['kill', 1]]);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'killed', nodeId: 1 });
+    });
+
+    it('closes the connection of the kill once it answered', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        await abortedCall(node, cluster, { killOnAbort: true });
+
+        const killer = node.kills()[0].from;
+        await until(() => node.closed().includes(killer), 'the kill connection to close');
+    });
+
+    it('ends a kill that is out at a disconnect() of the cluster: failed, at once', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.kill('never answers');
+        let waited = 0;
+
+        const { error, reason, timing } = await abortedCall(node, cluster,
+            { killOnAbort: true, timeout: 5000 }, 'query', () => {
+                if (node.statementThread() === undefined) return false;
+                // once the KILL is out, the app disconnects
+                until(() => node.kills().length === 1, 'the KILL').then(() => {
+                    const at = Date.now();
+                    cluster.disconnect();
+                    waited = -at;
+                });
+                return true;
+            });
+        waited += Date.now();
+
+        expect(error).toBe(reason);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'failed' });
+        expect(waited).toBeLessThan(1000);
+    });
+
+    // mysql2 lets a statement that is out run on after the end of its pool: an abort then
+    // finds the pool disconnected, and sends no kill
+    it('sends no KILL for an abort after a disconnect(): failed, at once', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, timing, waited } = await abortedCall(node, cluster,
+            { killOnAbort: true, timeout: 5000 }, 'query', () => {
+                if (node.statementThread() === undefined) return false;
+                cluster.disconnect();
+                return true;
+            });
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'failed' });
+        expect(waited).toBeLessThan(1000);
+    });
+
+    it('gives the kill 10 s at most, also for a call with a longer timeout', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.kill('never answers');
+
+        const { timing, waited } =
+            await abortedCall(node, cluster, { killOnAbort: true, timeout: 60000 });
+
+        expect(timing).toMatchObject({ step: 'kill', kill: 'timed out' });
+        expect(waited).toBeGreaterThanOrEqual(9900);
+        expect(waited).toBeLessThan(12000);
+    });
+
+    it('does the same for execute()', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, timing } =
+            await abortedCall(node, cluster, { killOnAbort: true }, 'execute');
+
+        expect(error).toBe(reason);
+        expect(node.kills().map(kill => kill.sql))
+            .toEqual([`KILL QUERY ${node.statementThread()}`]);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'killed' });
+    });
+
+    it.each([
+        ['the option is left out', {}],
+        ['the option is false', { killOnAbort: false }]
+    ])('sends no KILL and settles at once when %s', async (_name, options) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, timing, waited } = await abortedCall(node, cluster, options);
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        expect(waited).toBeLessThan(KILL_TAKES / 2);
+        expect(timing.step).toBe('statement');
+        expect('kill' in timing).toBe(false);
+    });
+
+    it('sends no KILL for an abort before the statement went out', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.ignoreUse();
+        // the USE never gets an answer: the call is in its prepare step when it aborts
+        const { error, reason, timing } = await abortedCall(node, cluster,
+            { killOnAbort: true, database: OTHER }, 'query', () => node.used());
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        expect(timing.step).toBe('prepare');
+    });
+
+    it('tells "gone" when the node has no such thread any more', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.kill('has no such thread');
+
+        const { error, reason, timing } = await abortedCall(node, cluster, { killOnAbort: true });
+
+        expect(error).toBe(reason);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'gone' });
+    });
+
+    it('tells "timed out" and settles at the timeout of the call when the KILL gets no answer',
+        async () => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            node.kill('never answers');
+
+            const { error, reason, timing, waited } =
+                await abortedCall(node, cluster, { killOnAbort: true, timeout: 400 });
+
+            expect(error).toBe(reason);
+            expect(timing).toMatchObject({ step: 'kill', kill: 'timed out' });
+            expect(waited).toBeGreaterThanOrEqual(380);
+            expect(waited).toBeLessThan(2000);
+        });
+
+    it('tells "failed" when no connection to the node opens for the KILL', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, timing } = await abortedCall(node, cluster, { killOnAbort: true },
+            'query', () => {
+                if (node.statementThread() === undefined) return false;
+                node.stop();
+                return true;
+            });
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'failed' });
+    });
+
+    it.each([
+        ['query', 'query: options.killOnAbort must be a boolean'],
+        ['execute', 'query: options.killOnAbort must be a boolean']
+    ])('refuses a value that is not a boolean in %s', async (call, message) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const error = await cluster[call](APP_SQL, [],
+            { killOnAbort: 'yes', redis: false, timeout: 500 }).catch((e: any) => e);
+
+        expect([error instanceof TypeError, error.message]).toEqual([true, message]);
+    });
+});

@@ -569,6 +569,14 @@ export class GaleraCluster {
             record(undefined, error);
             throw error;
         }
+        // null stands for false, as undefined does (#219)
+        const killOnAbort = queryOptions.killOnAbort ?? undefined;
+        if (killOnAbort !== undefined && typeof killOnAbort !== 'boolean') {
+            const error = new TypeError("query: options.killOnAbort must be a boolean");
+            Object.assign(error, { sent: false });
+            record(undefined, error);
+            throw error;
+        }
         // mysql2 throws for other values, or fails after the prepare. Before any node.
         // includes() counts the holes of a sparse array as undefined
         const unbindable = queryOptions.execute && values !== undefined && values !== null
@@ -846,6 +854,7 @@ export class GaleraCluster {
             );
             const step = last.timing.step ?? 'queue';
             const timing: IQueryTiming = { step, queuedMs, nodeId: last.nodeId };
+            if (last.timing.kill !== undefined) timing.kill = last.timing.kill;
             const returned: any = onTiming(timing);
             // an async onTiming: its rejection is logged, never left unhandled
             if (typeof returned?.then === 'function') returned.then(undefined, failed);

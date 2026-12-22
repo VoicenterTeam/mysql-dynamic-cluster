@@ -6,7 +6,7 @@ import {
     INodeReadyResult
 } from './src/types/NodeInterfaces';
 import {
-    IQueryTiming, QueryStep, ILentConnection, IWithConnectionOptions
+    IQueryTiming, QueryStep, KillResult, ILentConnection, IWithConnectionOptions
 } from './src/types/PoolInterfaces';
 import { IQueryError, INodeError } from './src/types/QueryErrorInterfaces';
 import { IClusterContext } from './src/types/ClusterContextInterfaces';
@@ -80,5 +80,6 @@ export {
     INodeCheckError
 };
 export type {
-    IQueryTiming, QueryStep, IQueryError, INodeError, ILentConnection, IWithConnectionOptions
+    IQueryTiming, QueryStep, KillResult, IQueryError, INodeError, ILentConnection,
+    IWithConnectionOptions
 };

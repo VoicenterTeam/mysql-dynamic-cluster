@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`killOnAbort`, an option of `query()` and `execute()`: an aborted statement stops on the server too** (#219). Without it, an abort of the `signal` after the statement went out rejects at once, and MySQL runs the statement to its end: a write commits, and a long read keeps the node busy. With `killOnAbort: true`, the pool sends `KILL QUERY` for the statement on a connection of its own to the same node, and the call rejects with the reason of the signal only once the kill answered, failed or ran out of the `timeout` of the call, at most 10 s. MySQL answers a `KILL QUERY` once it marked the statement to stop, and the statement stops at its next check of that mark. A `disconnect()` ends a kill that is out as `failed`.
+  - `onStep` gets a new step, `kill`, and `onTiming` reports it with a field `kill`: `killed`, `gone`, `timed out` or `failed`. The `attempt.step` attribute of `operation.duration` can be `kill`.
+  - A write may still have run: a kill does nothing to a statement that had finished, and a `CALL` keeps the statements that finished before it. The rejection keeps `sent: true`.
+  - Per call only, and only with a `signal`. `withConnection()` does not take it yet.
+  - A pool whose host is a proxy or a virtual address in front of several nodes can send the kill to another node. Each aborted call opens its own kill connection, outside `connectionLimit`.
+
 ## 4.4.0 (2026-12-21)
 
 The same code as 4.4.0-rc.1. vc-dal tested it with its whole test suite and its three-node Galera contract suite, all green. Its MySQL contract suite passed but for one row that counts the statements a call sent, which now sees the session probe of #48. vc-dal has a fix for that row on a branch.

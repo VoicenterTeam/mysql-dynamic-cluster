@@ -234,6 +234,8 @@ Signature:
   [The `onTiming` option](#the-ontiming-option).
 - `onStep` gets no default. `null` counts as none. It is checked right
   after `onTiming`: see [The `onStep` option](#the-onstep-option).
+- `killOnAbort` gets no default. `null` counts as `false`. It is checked
+  right after `onStep`: see [The `killOnAbort` option](#the-killonabort-option).
 
 ### 2. Metrics
 
@@ -678,12 +680,14 @@ The package exports `IQueryTiming` and `QueryStep` as types:
 | `step` | Where the last attempt ended, see the next table. |
 | `queuedMs` | The time the call waited for a connection, summed over every node it tried. In milliseconds, with a fraction: it comes from a monotonic clock. |
 | `nodeId` | The node of the last attempt. |
+| `kill` | How the `KILL QUERY` of `killOnAbort` ended, when the last attempt sent one: `killed`, `gone`, `timed out` or `failed`. Left out otherwise (#219). |
 
 | `step` | The last attempt ended |
 | --- | --- |
 | `queue` | while it waited for a connection of the pool: in mysql2's queue, or while a new connection opened |
 | `probe` | during the ping of an idle connection |
 | `prepare` | during the reset, the `USE` or the probe before the statement, or with the `MDC_UNSAFE_SQL_MODE` or `MDC_UNSAFE_CHARSET` refusal |
+| `kill` | during the `KILL QUERY` of `killOnAbort`, after an abort at `statement` (#219) |
 | `statement` | after the statement went to the connection. A call that resolved has this step too. When mysql2 throws at the send, before it wrote anything, the attempt keeps the step it had, `prepare` |
 
 The wait for a connection runs from the request to mysql2 until the
@@ -747,6 +751,7 @@ It is called synchronously, from inside the code that enters the step:
 | `probe` | as the borrow starts the probe of an idle connection |
 | `prepare` | as the borrow starts the reset, the `USE` or the probe before the statement. Every attempt that got its connection enters it, also one whose connection needs none of them |
 | `statement` | right after mysql2's `query()` or `execute()` returned: the statement was handed to the connection and counts as sent. When mysql2 throws there, it is not called |
+| `kill` | as the `KILL QUERY` of `killOnAbort` starts, after an abort at `statement` (#219) |
 
 It is called only when the step or the node differs from its last call in
 the same call. After a failed probe the borrow asks mysql2 again: `queue`
@@ -799,6 +804,60 @@ How it differs from `onTiming`:
 
 Used together, `onTiming` is called once with the same values as without
 `onStep`.
+
+### The `killOnAbort` option
+
+(#219). Without it, an abort of the `signal` after the statement went to
+the connection rejects the call at once and destroys its connection, and
+nothing tells the server. MySQL notices a closed connection only when it
+next writes to it, so a write runs to its end and commits, and a long read
+that computes before its first row keeps the node busy until then.
+
+With `killOnAbort: true` and an abort at `statement`, the pool destroys
+the connection as before, then opens one short-lived connection to the
+same node, with the settings and the flags of its pool and outside its
+`connectionLimit`, and sends `KILL QUERY` with the `threadId` of the
+destroyed connection. The call rejects with the reason of the signal as it
+is, only once the kill answered, failed or ran out of its bound: the
+`timeout` of the call, at most 10 s, and 10 s for a call with none. The
+login and the `KILL` share that bound. A `disconnect()` of the pool ends a
+kill that is out as `failed`, so its call settles then. mysql2 lets a
+statement that is out run on after a `disconnect()`, and an abort of it
+then sends no kill and ends as `failed` at once. An abort before the
+statement went out sends no kill: nothing ran.
+
+`onStep` is called with `kill` as the kill starts, and `onTiming` reports
+the step `kill` with a field `kill`, a `KillResult`: `killed` (the server
+answered), `gone` (1094, no such thread: the statement had ended), `timed
+out`, or `failed` (no connection opened, the `KILL` failed, such as on a
+node that is down, or a `disconnect()` came first). The pool logs one
+`info` line with the result. The `operation.duration` record of the
+attempt has the step `kill`.
+
+MySQL answers `KILL QUERY` once it has marked the statement to stop. The
+statement stops at its next check of that mark, mostly at once, and a
+write rolls back then, which can take a while for a large one. One that
+had finished stays done, and a `CALL` keeps the statements of the
+procedure that finished before the kill. So the rejection keeps `sent:
+true`: a write may have run. On the rig a long `SELECT` and an `UPDATE`
+that waited for a row lock no longer ran by the time the call settled.
+
+The kill goes to the host and port of the pool, as its user, which needs
+no extra privilege for a thread of its own. `KILL` is local to a Galera
+node, so a pool whose host is a proxy or a virtual address in front of
+several nodes can send the kill to another node than the one that ran the
+statement, where that thread id may be another statement. MySQL hands out
+connection ids in rising order, so a reused id within the bound is not a
+practical case on one node. Each aborted call opens its own kill
+connection, outside `connectionLimit`, with no limit on how many are out
+at once.
+
+It is an option of a call only, for `query()` and `execute()`, and does
+something only with a `signal`. `null` counts as `false`. Any other value
+that is not a boolean rejects with the `TypeError` `query:
+options.killOnAbort must be a boolean` and `sent: false`, before any node.
+`withConnection()` and `getConnection()` do not take it, and
+`multiStatementQuery()` leaves it out.
 
 ### `execute()` and bound values
 
