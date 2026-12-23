@@ -861,7 +861,7 @@ the `timeout`. A call with `timeout: 0` can keep a kill that hangs to a
 short bound this way. It is used only when a kill is sent, so it does
 nothing without `killOnAbort` or a `signal`.
 
-Since 4.6.0-rc.1 `killTimeout` may be a function. `Pool._killBound()` calls
+Since 4.6.0 `killTimeout` may be a function. `Pool._killBound()` calls
 it once, with no argument, right before `_killQuery()`, inside the abort
 of the signal, so it can return the time the call has left then. An
 integer from 1 to 10000 is the bound. When it throws or returns anything
@@ -934,7 +934,7 @@ out, such as `fn` between two statements or before it got the connection,
 no kill is sent.
 `withConnection()` has no `onStep` and no `onTiming`: the `info` line of
 the pool tells the result, and `kill` of `ILentOutcome` holds it for the
-cluster. Since 4.6.0-rc.1 the cluster hands it to the `onKill` option of
+cluster. Since 4.6.0 the cluster hands it to the `onKill` option of
 the call: when the attempt rejects with `outcome.aborted` and
 `outcome.kill` set, `_tellKill()` calls `onKill(result, nodeId)` once,
 before the call records and rejects with the reason. With no kill sent,
