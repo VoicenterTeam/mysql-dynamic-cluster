@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.5.0-rc.2 (2026-12-23)
 
 ### Changed
 
@@ -58,7 +58,6 @@
   `serverPublicKey`, to avoid that. A host sets `ssl: false` to turn off the `ssl` of
   `defaultPoolSettings`. See
   [configuration.md](docs/configuration.md#ssl-serverpublickey-and-allowpublickeyretrieval).
-
 
 ## 4.5.0-rc.1 (2026-12-22)
 
