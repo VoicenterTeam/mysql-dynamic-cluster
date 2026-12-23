@@ -474,6 +474,14 @@ that was idle longer than `probeIdle` fails its probe, which costs the
 call nothing: the pool takes the next connection of the node (#93). One
 used more recently fails under the statement itself, with `sent: true`,
 and the next node is not tried.
+One error sets `sent` back to `false` after the pool handed the statement
+over: `code: 'CLIENT_CHARSET_UNKNOWN'`. Since mysql2 3.26.2, mysql2 reads
+the charset back after a reset or a `SET NAMES` and holds the next command
+behind that read. When the read fails, such as with the 1047 of a node that
+left the primary component, mysql2 fails the held command with that code
+and closes the connection. Pipelining is off, so mysql2 never wrote it.
+The pool does not take the connection back, and the next node is tried as
+after any attempt that sent nothing.
 The pool also writes `sent` on the error when the error can take it, but
 the loop reads the outcome: a frozen error, or one the app handed
 `failWaiting()` that many queries share, is decided the same way. So is an
@@ -516,6 +524,7 @@ Only the `signal` option bounds the whole call.
 | `MDC_UNSAFE_SQL_MODE`, values in the text under `NO_BACKSLASH_ESCAPES` | no, although `sent` is `false` |
 | `MDC_UNSAFE_CHARSET`, values in the text where the session reads its text in another multi-byte charset than mysql2 sends (#48) | no, although `sent` is `false` |
 | `MDC_PACKETS_OUT_OF_ORDER`, a reply whose packets came with a wrong sequence number (#94) | no: a defect of the client or the server, which another node would meet again |
+| `CLIENT_CHARSET_UNKNOWN`, mysql2's read-back of the charset failed, and the statement held behind it was never written | yes: `sent` is `false` |
 | `MDC_NODE_DOWN`, the node went down while the request waited for a connection (#98) | yes: `sent` is `false`. The attempt ends in the step `queue`, and the next node starts with `queue` |
 | any other error with `sent: false` | yes |
 | errno 1047, not ready, with `sent: true` | yes, unless `retryNotReady: false` |
@@ -763,7 +772,7 @@ It is called synchronously, from inside the code that enters the step:
 | `queue` | as the borrow asks mysql2 for a connection, at each request: the first one of the attempt, and the one after a failed probe too |
 | `probe` | as the borrow starts the probe of an idle connection |
 | `prepare` | as the borrow starts the reset, the `USE` or the probe before the statement. Every attempt that got its connection enters it, also one whose connection needs none of them |
-| `statement` | right after mysql2's `query()` or `execute()` returned: the statement was handed to the connection and counts as sent. When mysql2 throws there, it is not called |
+| `statement` | right after mysql2's `query()` or `execute()` returned: the statement was handed to the connection and counts as sent. When mysql2 throws there, it is not called. A `CLIENT_CHARSET_UNKNOWN` after it still sets `sent` back to `false`, see [step 8](#8-retry-loop) |
 | `kill` | as the `KILL QUERY` of `killOnAbort` starts, after an abort at `statement` (#219) |
 
 It is called only when the step or the node differs from its last call in
@@ -944,7 +953,13 @@ them:
   the error of the call, with `sent: true`: the prepare went to the server,
   so no other node is tried, and the connection is reset before it goes
   back. A node that answers the prepare with 1047 is left for the next
-  node, as for a statement.
+  node, as for a statement. More values than the statement has `?` reject
+  with mysql2's `RangeError` `Too many bind parameters: expected at most N,
+  received M`, no `code`, since mysql2 3.25. mysql2 refuses them after the
+  prepare and sends no execute. The error has `sent: true`, as the
+  statement was handed to mysql2, also when mysql2 had the prepare in its
+  cache and sent nothing. So no other node is tried. Before, mysql2 dropped
+  the extra values.
 - **Timeout.** The `timeout` of the query covers the prepare and the
   execute together: `Pool.query` arms it when it sends the statement, since
   mysql2 times only the execute. On expiry the call fails with
@@ -1162,13 +1177,18 @@ itself at `debug`.
   itself: the query that asked was never sent, so it gets that error of the
   closed connection too, `sent: false`, as the held statements do.
 - **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,
+  or `sent: false` for `CLIENT_CHARSET_UNKNOWN`, which mysql2 never wrote (see
+  [step 8](#8-retry-loop)). `fn` ran, so that one does not move the call either. It
   goes to `_status.realFailure(error, false)` through `failedOnNode()`, and
   rejects the statement. A 1047 of the first statement, with nothing else sent
   and `retryNotReady` not `false`, becomes `outcome.notReady` and closes the
   connection. An error
   `isBroken()` reads as broken, fatal or `PROTOCOL_SEQUENCE_TIMEOUT`, closes it,
   fails the other statements out with `MDC_CONNECTION_CLOSED` and `sent: true`,
-  and drops it at once.
+  and drops it at once. After `CLIENT_CHARSET_UNKNOWN` they get `sent: false`:
+  mysql2 held them all behind the read-back and wrote none. mysql2 hands its
+  one error to each, so they get that `MDC_CONNECTION_CLOSED` error instead,
+  and nothing written on the error of mysql2 reaches them.
 - **Packets out of order.** `_borrow.watch()` from the arrival of the
   connection until it goes back. The borrow drops the connection, and every
   statement out rejects with the `MDC_PACKETS_OUT_OF_ORDER` error, `sent:

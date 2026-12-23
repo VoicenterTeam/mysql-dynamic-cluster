@@ -510,7 +510,10 @@ every other command of the pool. `query()` and
   may change the charset, such as `SET NAMES`. That is one more round
   trip per reset, which `Com_select` of the server counts. The pool does
   not wait for it: the next command on the connection waits behind it in
-  mysql2. A reset that fails or does not answer
+  mysql2. When the read fails, such as with a 1047, mysql2 fails that
+  command with `CLIENT_CHARSET_UNKNOWN` without writing it and closes the
+  connection. `query()` reports it with `sent: false` and may try the next
+  node, see [the retry loop](cluster.md#8-retry-loop). A reset that fails or does not answer
   within `resetTimeout` (1000 ms by default) destroys the connection with
   its socket (`drop()` of [ServerFlags.ts](../../src/pool/ServerFlags.ts)),
   logged at `warn`. mysql2 has no time limit for a reset, and a Galera

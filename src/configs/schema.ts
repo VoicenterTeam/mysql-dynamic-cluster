@@ -82,12 +82,14 @@ const sslOptions = z.strictObject({
     verifyIdentity: typed<boolean>(value => typeof value === 'boolean', 'boolean')
 }).partial();
 // The ssl option of mysql2: TLS options, or the name of a profile of mysql2, which knows one.
-// A boolean is refused: mysql2 throws for it when it makes the pool
+// false is no TLS, so a host can turn off the ssl of defaultPoolSettings. true is refused:
+// mysql2 throws for it when it makes the pool
 const ssl = z.union([
     z.string().refine(name => name === 'Amazon RDS', {
         error: "Invalid ssl: the one profile mysql2 knows is 'Amazon RDS'"
     }),
-    sslOptions
+    sslOptions,
+    z.literal(false)
 ], { error: "Invalid ssl: expected an object of TLS options or the name of a profile of mysql2" });
 const isKey = (value: unknown) => isText(value) || value instanceof KeyObject;
 type Key = Text | KeyObject;

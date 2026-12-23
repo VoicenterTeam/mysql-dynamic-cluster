@@ -76,6 +76,14 @@ describe('the settings schema', () => {
         expect(second).toMatchObject({ ...defaults, allowPublicKeyRetrieval: true });
     });
 
+    // mysql2 reads a falsy ssl as no TLS
+    it('a host turns a default ssl off with ssl: false, and the other hosts keep it', () => {
+        const [first, second] = mixed({ ssl: { ca: 'default' } }, { ssl: false }, {});
+
+        expect(first.ssl).toBe(false);
+        expect(second.ssl).toEqual({ ca: 'default' });
+    });
+
     it('a host with them set to undefined keeps the defaults', () => {
         const defaults = { ssl: { ca: 'default' }, serverPublicKey: PEM };
         const own = {
@@ -91,9 +99,14 @@ describe('the settings schema', () => {
         const ssl = { ca: PEM };
 
         const [first, second] = mixed({ ssl }, {}, {});
+        // what mysql2 does with the options of the pool of the first host
+        new (mysql as any).ConnectionConfig({ ssl: first.ssl });
 
         expect(first.ssl).not.toBe(ssl);
         expect(first.ssl).not.toBe(second.ssl);
+        expect(first.ssl).toEqual({ ca: PEM, rejectUnauthorized: true });
+        expect(second.ssl).toEqual({ ca: PEM });
+        expect(ssl).toEqual({ ca: PEM });
     });
 
     it.each([
@@ -309,6 +322,33 @@ describe('ssl reaches mysql2', () => {
         }
     });
 });
+
+// A host that turned a default ssl off: its connections get no ssl key at all
+it('a host with ssl: false under a default ssl: createPool and the kill connection get no ssl',
+    async () => {
+        const [settings] = mixed({ ssl: { ca: PEM }, flags: [] }, { ssl: false });
+        const createPool = jest.spyOn(mysql, 'createPool').mockImplementation(() => {
+            throw new Error('createPool reached');
+        });
+        const createConnection = jest.spyOn(mysql, 'createConnection').mockImplementation(() => {
+            const connection: any = new EventEmitter();
+            connection.query = (_options: object, done: (error: null) => void) => done(null);
+            connection.end = jest.fn();
+            connection.destroy = jest.fn();
+            return connection;
+        });
+        const pool = new Pool({ id: 1, ...settings }, 'keys');
+
+        await expect(pool.connect()).rejects.toThrow('createPool reached');
+        expect(await (pool as any)._killQuery(7, 2000)).toBe('killed');
+
+        const [poolOptions] = createPool.mock.calls[0] as any[];
+        const [killOptions] = createConnection.mock.calls[0] as any[];
+        for (const option of [poolOptions, killOptions]) {
+            expect('ssl' in option).toBe(false);
+            expect(option.allowPublicKeyRetrieval).toBe(true);
+        }
+    });
 
 // A Pool built without the settings schema, as some apps and tests do, still lets mysql2
 // ask for the key, as mysql2 3.24 did

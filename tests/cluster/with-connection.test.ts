@@ -100,6 +100,8 @@ const NAMES_GBK = 'SET NAMES gbk';
 const CALL_GBK = 'CALL set_names_gbk()';
 // a batch of MULTI_STATEMENTS that sets the charset that way, then fails
 const CALL_GBK_THEN_FAIL = CALL_GBK + '; SELECT nope';
+// a batch that sets the charset in a way mysql2 sees, then fails
+const NAMES_GBK_THEN_FAIL = NAMES_GBK + '; SELECT nope';
 // what mysql2 sends after a reset or a SET NAMES to read the charset of the session back. The
 // node answers with the charset the session holds
 const CHARSET_READ = 'SELECT @@character_set_client';
@@ -494,6 +496,26 @@ describe('execute binds its values', () => {
             .toEqual(['prepare ' + BOUND_CALL, 'execute ["a"]', READ]);
     });
 
+    // mysql2 3.25 refuses more values than the prepare announced parameters, after the prepare
+    it('more values than the statement has ?: a RangeError, sent true, no other node',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+
+            const refused = await cluster.withConnection(
+                (conn: any) => conn.execute(BOUND_CALL, ['a', 'b']).catch((e: any) => e),
+                { maxRetry: 2 });
+
+            expect(refused).toBeInstanceOf(RangeError);
+            expect(refused.message)
+                .toBe('Too many bind parameters: expected at most 1, received 2');
+            expect([refused.sent, refused.nodeId]).toEqual([true, 1]);
+            await backIdle(cluster);
+            // no execute. The close of the statement after the reset may come later or not
+            expect(n1.app().slice(0, 3)).toEqual(['prepare ' + BOUND_CALL, 'reset', CHARSET_READ]);
+            expect(n1.app().filter(what => what.startsWith('execute'))).toEqual([]);
+            expect(n2.app()).toEqual([]);
+        });
+
     it('values execute() refuses: sent false, nodeId, nothing sent, no other node',
         async () => {
             const { cluster, n1, n2 } = await twoNodes();
@@ -782,6 +804,70 @@ describe('the charset of the session (#48)', () => {
             expect(n1.raw().slice(-4).map(bytes => bytes.toString('latin1')))
                 .toEqual([NAMES_GBK, CHARSET_READ, PROBE, sent]);
         });
+
+    // mysql2 reads the charset back after a text that may change it, whatever the reply
+    it('after a batch with SET NAMES gbk whose reply is an error, mysql2 reads the charset ' +
+        'back and the values go in gbk', async () => {
+            const { cluster, n1 } = await twoNodes();
+            // mysql2 passes on only the error: the header of the SET before it is never read
+            n1.on(NAMES_GBK_THEN_FAIL, { replies: SIGNALLED });
+
+            const failed = await cluster.withConnection(async (conn: any) => {
+                const error = await conn.query(NAMES_GBK_THEN_FAIL).catch((e: any) => e);
+                await conn.query('SELECT ?', ['\u4e2d']);
+                return error;
+            });
+
+            expect(failed.errno).toBe(SIGNALLED.errno);
+            const sent = Buffer.concat([Buffer.from("SELECT '"), Buffer.from([0xd6, 0xd0]),
+                Buffer.from("'")]).toString('latin1');
+            expect(n1.raw().slice(-4).map(bytes => bytes.toString('latin1')))
+                .toEqual([NAMES_GBK_THEN_FAIL, CHARSET_READ, PROBE, sent]);
+        });
+});
+
+describe('a read-back of the charset that fails', () => {
+    // mysql2 holds the next statement behind its read-back of the charset. When the read
+    // fails, here with 1047, mysql2 fails the held statement with CLIENT_CHARSET_UNKNOWN and
+    // closes the connection: the statement was never written. fn ran, so no other node is tried
+    it('the statement behind it has sent false, and no other node is tried', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CHARSET_READ, { replies: NOT_READY });
+        const fn = jest.fn(async (conn: any) => {
+            await conn.query(NAMES_GBK);
+            return conn.query('SELECT 1').catch((e: any) => e);
+        });
+
+        const held = await cluster.withConnection(fn, { maxRetry: 2 });
+
+        expect([held.code, held.sent, held.nodeId]).toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect(n1.app()).toEqual([NAMES_GBK, CHARSET_READ]);
+        expect(n2.app()).toEqual([]);
+        await until(() => n1.closed() > 0);
+        expect(n1.closed()).toBe(1);
+    });
+
+    // mysql2 hands its one error to every command it held. The first statement settles with
+    // it, the second as a statement out on a connection that was destroyed: neither was sent
+    it('two statements behind it: neither was sent', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CHARSET_READ, { replies: NOT_READY });
+
+        const [first, second] = await cluster.withConnection(async (conn: any) => {
+            await conn.query(NAMES_GBK);
+            return Promise.all([conn.query('SELECT 1').catch((e: any) => e),
+                conn.query('SELECT 2').catch((e: any) => e)]);
+        }, { maxRetry: 2 });
+
+        expect([first.code, first.sent, first.nodeId])
+            .toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+        expect([second.code, second.sent, second.nodeId])
+            .toEqual(['MDC_CONNECTION_CLOSED', false, 1]);
+        expect(second).not.toBe(first);
+        expect(n1.app()).toEqual([NAMES_GBK, CHARSET_READ]);
+        expect(n2.app()).toEqual([]);
+    });
 });
 
 describe('the round trips of a call (#202)', () => {

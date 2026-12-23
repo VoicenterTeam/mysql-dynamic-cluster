@@ -305,6 +305,29 @@ describe('refused by sql-escaper since 1.10, with the code of the package', () =
 
         expect(error).toBe(thrown);
     });
+
+    // sql-escaper 1.10 throws these too. They are not about a comment a server can skip, so
+    // they come back as they are: no code, no sent, no nodeId. Before, the text went to the
+    // node, which answered with a syntax error
+    const NO_COLUMN = /^an object expanded into key = value pairs has no column to set/;
+    const FORMS = /^argument sql has a placeholder at position \d+ whose value forms \/\* or --/;
+    it.each([
+        ['SET ? with an empty object', 'UPDATE t SET ?', [{}], NO_COLUMN],
+        ['SET ? with a Date', 'UPDATE t SET ?', [new Date(0)], NO_COLUMN],
+        ['a raw value that forms /* with the text before it', 'SELECT 1/?', [raw('*2')], FORMS],
+        ['a raw value that forms /* with the text after it', 'SELECT ?*1', [raw('1/')], FORMS]
+    ])('%s: the TypeError of sql-escaper as it is, before any node', async (_name, sql, values,
+        message) => {
+        const { cluster, poolQuery } = makeCluster();
+
+        const error = await cluster.query(sql, values).catch(e => e);
+
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toMatch(message);
+        expect([error.code, error.sent, error.nodeId]).toEqual([undefined, undefined, undefined]);
+        expect(poolQuery).not.toHaveBeenCalled();
+        expect(Metrics.recordQuery).toHaveBeenCalledTimes(1);
+    });
 });
 
 // The values go into the text once, before the call waits for anything: the text checked is the

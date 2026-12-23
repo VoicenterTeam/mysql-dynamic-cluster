@@ -74,8 +74,8 @@ interface IPoolSettings {
     // mysql2 connection flags, such as ['-CLIENT_QUERY_ATTRIBUTES']. Passed to mysql2 as they are
     flags?: string | string[],
     // mysql2's TLS options of every connection: an object of TLS options, or 'Amazon RDS'.
-    // Left out: no TLS
-    ssl?: ConnectionOptions['ssl'],
+    // Left out: no TLS. false: no TLS, also when defaultPoolSettings has ssl
+    ssl?: ConnectionOptions['ssl'] | false,
     // The RSA public key of the server, as PEM text, a Buffer or a KeyObject. mysql2 encrypts
     // the password with it for caching_sha2_password and sha256_password without TLS
     serverPublicKey?: ConnectionOptions['serverPublicKey'],

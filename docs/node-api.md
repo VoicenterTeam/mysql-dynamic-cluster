@@ -503,6 +503,7 @@ The call moves to the next node in two cases only:
 | `fn` sent anything else, or a later statement got 1047 | no |
 | `fn` threw or rejected with an error of its own | no |
 | A statement refused before it was sent, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
+| A statement mysql2 held behind its read-back of the charset, when that read failed: `CLIENT_CHARSET_UNKNOWN` | no, although that statement has `sent: false`: `fn` ran |
 | The signal aborted | no |
 
 A 1047 means the node did not run the statement, so `fn` can run again on another node.
@@ -537,6 +538,7 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | The error of a statement, as mysql2 made it, with `nodeId` and `sent: true` | `fn` rethrew it. Also the 1047 of the first statement when no node is left |
 | The error of the probe before a `conn.query()` with values in its text, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of that query: the probe failed, such as with 1047, a lost connection or a timeout, and the query was not sent. Also that 1047 when no node is left. `sent: false` speaks of that query alone: statements of `fn` before it may have run, a `SELECT` of a function that writes too |
 | An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_UNSAFE_CHARSET`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of `execute()` for values it refuses. Also a `TypeError` mysql2 throws at the send, before it wrote anything |
+| `CLIENT_CHARSET_UNKNOWN`, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of a statement mysql2 never wrote. Since mysql2 3.26.2 it reads the charset back after a reset or a `SET NAMES` and holds the next statement behind that read. When the read fails, such as with 1047, it fails the held statement and closes the connection. Other statements of `fn` held behind the same read reject with `MDC_CONNECTION_CLOSED` and `sent: false` |
 | `MDC_PACKETS_OUT_OF_ORDER`, with `expected`, `received`, `nodeId` and `sent: true` | The reply of a statement came with a wrong sequence number, see [Packets out of order](#packets-out-of-order) |
 | What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors`. The same for what the `toSqlString()` of a value threw while `conn.query()` wrote it, which `fn` rethrew |
 | The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |
@@ -581,7 +583,10 @@ since a later statement would then overtake it. Await the statement before it. W
 function. Other values reject with the `TypeError` `execute: values must be an array, with no
 undefined and no function in it`, `sent: false` and `nodeId`, and nothing is sent: mysql2
 would send the prepare for a hole. A `TypeError` mysql2 throws at the send, before it wrote
-anything, rejects the statement the same way.
+anything, rejects the statement the same way. More values than the statement has `?` reject
+with mysql2's `RangeError` `Too many bind parameters: expected at most N, received M`, with
+`sent: true` and `nodeId`. mysql2 refuses them after the prepare, since 3.25, and sends no
+execute. `sent` is `true` as the statement was handed to mysql2, as for `cluster.execute()`.
 
 ### What happens to the connection
 
@@ -874,7 +879,7 @@ a refused login. These are common, and none of them is one:
 | `ER_BAD_DB_ERROR` (`errno` 1049) | The `database` of the settings does not exist on that node. | the server |
 
 mysql2 makes more codes of its own while it logs in. They are listed here from reading the
-source of mysql2 3.24.6. No test of this package produces them, so take the list as a guide.
+source of mysql2 3.27.0. Few tests of this package produce them, so take the list as a guide.
 None of them is a wrong user or password:
 
 | `code` | When mysql2 makes it |
@@ -882,7 +887,9 @@ None of them is a wrong user or password:
 | `HANDSHAKE_UNKNOWN_ERROR` | The server sent a packet mysql2 did not expect during the login. |
 | `AUTH_SWITCH_PLUGIN_ERROR` | An authentication plugin failed, or the server asked for one mysql2 does not have. |
 | `MYSQL_CLEAR_PASSWORD_NOT_ENABLED` | The server asked for the password in clear text, which mysql2 refuses by default. |
-| `HANDSHAKE_NO_SSL_SUPPORT`, `HANDSHAKE_SSL_ERROR` | Only with TLS. This package sets no `ssl` option on its pools, so it should not come up. |
+| `HANDSHAKE_NO_SSL_SUPPORT`, `HANDSHAKE_SSL_ERROR` | Only with TLS: the `ssl` pool setting is set, and the server has no TLS or the TLS setup failed. |
+| `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED` | The server asked for its RSA public key, as `caching_sha2_password` does with no cached entry for the user, with `allowPublicKeyRetrieval: false` and neither `ssl` nor `serverPublicKey`. Since mysql2 3.26.0. See [configuration.md](configuration.md#ssl-serverpublickey-and-allowpublickeyretrieval). |
+| `CLIENT_CHARSET_UNKNOWN` | mysql2 could not read the charset of the session back, after a login, a reset or a `SET NAMES`, since 3.26.2. The command held behind that read fails with it, without being written, and mysql2 closes the connection. `query()` gives it `sent: false`, see [the retry loop](subsystems/cluster.md#8-retry-loop). |
 | `PROTOCOL_ERROR`, `PROTOCOL_UNEXPECTED_PACKET` | The server sent a packet when no command was waiting for one. mysql2 raises these on the connection, so they may never reach a health check. |
 
 A refused login is `ER_ACCESS_DENIED_ERROR` with `errno` 1045 and `sqlState` `'28000'`.

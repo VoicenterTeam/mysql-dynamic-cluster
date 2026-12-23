@@ -52,7 +52,7 @@ Base configuration applied to every host in `hosts`.
 | `redisFactor` | `number` | `1` |
 | `flags` | `string` or `string[]` | not set: picked per node, see [below](#flags) |
 | `timezone` | `'local'`, `'Z'`, `'+HH:MM'` or `'-HH:MM'`. One per cluster: a host may not set one. See [below](#timezone) | not set: mysql2's `'local'` |
-| `ssl` | object of TLS options, or `'Amazon RDS'`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | not set: no TLS |
+| `ssl` | object of TLS options, `'Amazon RDS'`, or `false` for no TLS. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | not set: no TLS |
 | `serverPublicKey` | PEM text as a `string` or `Buffer`, a `KeyObject`, or `{ key, padding }`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | not set |
 | `allowPublicKeyRetrieval` | `boolean`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | `true` |
 
@@ -162,6 +162,8 @@ and refuses the login otherwise with `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`.
   `rejectUnauthorized` and `verifyIdentity`. `ssl: {}` turns TLS on with the CAs of Node.
   mysql2 checks the certificate unless `rejectUnauthorized` is `false`. The string
   `'Amazon RDS'` is the one profile mysql2 knows. `ssl: true` is refused: mysql2 throws for it.
+  `ssl: false` is no TLS: a host sets it to turn off the `ssl` of `defaultPoolSettings`. The
+  package then passes no `ssl` to mysql2 for that host.
 - `serverPublicKey` is the RSA public key of the server, which mysql2 then uses without
   asking. Read it from the server once, over a path you trust, for example the file
   `public_key.pem` in its data directory, or `SHOW STATUS LIKE

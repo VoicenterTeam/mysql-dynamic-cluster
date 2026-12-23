@@ -55,6 +55,14 @@ export interface IPoolCall {
 const KILL_BOUND = 10000;
 // what MySQL answers a KILL of a thread it does not have
 const ER_NO_SUCH_THREAD = 1094;
+// What mysql2 fails the commands with that waited behind its read-back of the charset, after
+// a login, a reset or a SET NAMES, when that read failed. mysql2 throws it in _nextCommand()
+// once the read-back ended, and _notifyError() hands the one error to every command still in
+// its queue, then closes the connection. None of them was written: that holds only while
+// pipelining is off, as mysql2 then writes a command once the one before it ended. With
+// pipelining on, written commands would be in that queue too. The settings schema cannot turn
+// pipelining on
+const CHARSET_UNKNOWN = 'CLIENT_CHARSET_UNKNOWN';
 
 // AKA galera node
 export class Pool {
@@ -95,8 +103,8 @@ export class Pool {
     // of the options when not set, so mysql2 keeps its 'local'
     private readonly _timezone?: string;
     // mysql2's ssl, serverPublicKey and allowPublicKeyRetrieval of every connection to this
-    // node. ssl and serverPublicKey are left out when not set
-    private readonly _security: Pick<IMixedPoolSettings,
+    // node. ssl and serverPublicKey are left out when not set, ssl also when false
+    private readonly _security: Pick<mysql.ConnectionOptions,
         'ssl' | 'serverPublicKey' | 'allowPublicKeyRetrieval'>;
     // the statements of execute() mysql2 keeps per connection, see SessionState.executed()
     private readonly _maxPreparedStatements: number;
@@ -182,7 +190,8 @@ export class Pool {
         // a Pool built without the settings schema lets mysql2 ask for the key too
         const { ssl, serverPublicKey, allowPublicKeyRetrieval = true } = settings;
         this._security = {
-            ...(ssl !== undefined ? { ssl } : {}),
+            // false, a host that turned the ssl of the defaults off, is left out as well
+            ...(ssl !== undefined && ssl !== false ? { ssl } : {}),
             ...(serverPublicKey !== undefined ? { serverPublicKey } : {}),
             allowPublicKeyRetrieval
         };
@@ -603,6 +612,8 @@ export class Pool {
                 outcome.sent = true;
                 const onReply = (error: mysql.QueryError | null, result: T) => {
                     this._session.observe(conn, error, result);
+                    // held behind a read-back of the charset that failed: never written
+                    if (Pool._heldBehindReadBack(error)) outcome.sent = false;
                     if (error) return fail(error, conn);
                     if (settled) return;
                     settled = true;
@@ -1348,7 +1359,11 @@ export class Pool {
                     }
                     if (isBroken(error)) {
                         closed ??= () => this._lentClosed('the connection was destroyed', false);
-                        failOut(this._lentClosed('the connection was destroyed', true));
+                        // After CLIENT_CHARSET_UNKNOWN none of the statements out was written,
+                        // see CHARSET_UNKNOWN. They get this error, not the one mysql2 hands
+                        // to each, so nothing written on that one reaches them
+                        const written = !Pool._heldBehindReadBack(error);
+                        failOut(this._lentClosed('the connection was destroyed', written));
                         dropSafely();
                     }
                 };
@@ -1469,8 +1484,11 @@ export class Pool {
                                 out.delete(own);
                                 this._session.observe(conn, error, result);
                                 if (!error) return resolveStatement(result);
-                                // the first statement and nothing else: nothing of fn ran
-                                failedOnNode(error, order === 1 && sentCount === 1, true);
+                                // the first statement and nothing else: nothing of fn ran.
+                                // One held behind a read-back of the charset that failed was
+                                // never written
+                                failedOnNode(error, order === 1 && sentCount === 1,
+                                    !Pool._heldBehindReadBack(error));
                                 fail(error);
                             };
                             try {
@@ -1583,6 +1601,21 @@ export class Pool {
                 reject(error);
             });
         });
+    }
+
+    /**
+     * Whether mysql2 failed a command with CLIENT_CHARSET_UNKNOWN, which it held behind its
+     * read-back of the charset and never wrote. A code that throws when read counts as none
+     * @param error what mysql2 called back with
+     * @private
+     */
+    private static _heldBehindReadBack(error: unknown): boolean {
+        try {
+            return typeof error === 'object' && error !== null
+                && (error as { code?: unknown }).code === CHARSET_UNKNOWN;
+        } catch {
+            return false;
+        }
     }
 
     /**

@@ -107,7 +107,10 @@ type Mode =
     | 'is not ready for the prepare'
     | 'ignores the probe'
     // answers the probe with 1047
-    | 'is not ready for the probe';
+    | 'is not ready for the probe'
+    // answers mysql2's read-back of the charset with 1047, 20 ms late, so the next statement
+    // waits behind it in mysql2
+    | 'is not ready for the read-back';
 
 interface INode {
     port: number,
@@ -209,6 +212,9 @@ const listen = async (
             }
             if (sql.startsWith(ROWS)) {
                 return connection.writeTextResult([{ a: '1' }], [column('a')]);
+            }
+            if (sql === CHARSET_READ && mode === 'is not ready for the read-back') {
+                return setTimeout(() => refuse(1047, 'WSREP not ready'), 20);
             }
             if (sql === CHARSET_READ) {
                 return connection.writeTextResult([{ c: session.charset }], [column('c')]);
@@ -537,6 +543,28 @@ describe('execute()', () => {
         expect(n2.app()).toEqual(['prepare ' + SELECT, 'execute ["x"]']);
     });
 
+    // Since mysql2 3.25 it refuses more values than the prepare announced parameters, after
+    // the prepare and before the execute. sent is true as for every statement mysql2 got:
+    // also when its cache had the prepare, so nothing went out for this call
+    it.each([
+        ['the first call', [] as string[]],
+        ['a call whose prepare mysql2 has cached', ['x']]
+    ])('more values than the statement has ?, %s: a RangeError, sent, no other node',
+        async (_name, before) => {
+            const { cluster, n1, n2 } = await twoNodes();
+            if (before.length > 0) await cluster.execute(SELECT, before);
+
+            const { error } = await settle(cluster.execute(SELECT, ['x', 'y'], { maxRetry: 2 }));
+
+            expect(error).toBeInstanceOf(RangeError);
+            expect(error.message)
+                .toBe('Too many bind parameters: expected at most 1, received 2');
+            expect([error.code, error.sent, error.nodeId]).toEqual([undefined, true, 1]);
+            const calls = before.length > 0 ? ['execute ["x"]'] : [];
+            expect(n1.app()).toEqual(['prepare ' + SELECT, ...calls]);
+            expect(n2.app()).toEqual([]);
+        });
+
     it('with no values: a prepare and an execute without parameters', async () => {
         const node = await listen();
         const cluster = await clusterOf(node);
@@ -862,6 +890,58 @@ describe('values in the text and the charset of the session (#48)', () => {
                 NAMES_GBK, CHARSET_READ, PROBE, text([0xd6, 0xd0]).toString('latin1'), FAIL,
                 CHARSET_READ, PROBE, text([0xe4, 0xb8, 0xad]).toString('latin1')
             ]);
+        });
+
+    // A server whose sessions start in gbk, as the charset of the login or the default of the
+    // server. mysql2 sends utf8mb4 after the login, so values are refused. After a reset
+    // mysql2 reads the charset back: the values go, in gbk
+    it('a session that starts in gbk: refused after the login, in gbk after a reset',
+        async () => {
+            const node = await listen(1, false, 'gbk');
+            const cluster = await clusterOf(node);
+            const { error } = await settle(cluster.query(SELECT, ['\u4e2d']));
+            await settle(cluster.query(FAIL));
+
+            await cluster.query(SELECT, ['\u4e2d']);
+
+            expect(error.code).toBe('MDC_UNSAFE_CHARSET');
+            const text = Buffer.concat([Buffer.from("SELECT '"), Buffer.from([0xd6, 0xd0]),
+                Buffer.from("' AS v")]).toString('latin1');
+            expect(node.raw().slice(-5).map(bytes => bytes.toString('latin1')))
+                .toEqual([PROBE, FAIL, CHARSET_READ, PROBE, text]);
+            expect(node.app().slice(0, 5)).toEqual([PROBE, FAIL, 'reset', CHARSET_READ, PROBE]);
+        });
+});
+
+// mysql2 reads the charset back after a reset and holds the next command behind that read.
+// When the read fails, as with the 1047 of a node that left the primary component, mysql2
+// fails the held command with CLIENT_CHARSET_UNKNOWN and closes the connection. That command
+// was never written, so the call moves on as after any attempt that sent nothing
+describe('a read-back of the charset that fails', () => {
+    it.each<[string, (cluster: any) => Promise<any>, string[]]>([
+        ['query()', cluster => cluster.query(CLEAN, undefined, { maxRetry: 2 }), [CLEAN]],
+        ...forms.map(([name, call]): [string, (cluster: any) => Promise<any>, string[]] => [
+            name, cluster => call(cluster, ['x'], { maxRetry: 2 }),
+            ['prepare ' + SELECT, 'execute ["x"]']])
+    ])('%s: the statement behind it was not sent, the connection is gone, the next node answers',
+        async (_name, call, onNext) => {
+            const { cluster, n1, n2 } = await twoNodes();
+            const asked = jest.spyOn(cluster.pools[0], 'query');
+            n1.become('is not ready for the read-back');
+            await settle(cluster.query(FAIL));
+
+            await call(cluster);
+
+            // the attempt on node 1, after the one of FAIL
+            const { error } = await settle(asked.mock.results[1].value);
+            const outcome: any = asked.mock.calls[1][2];
+            expect([error.code, error.sent, outcome.sent])
+                .toEqual(['CLIENT_CHARSET_UNKNOWN', false, false]);
+            expect(n1.app()).toEqual([FAIL, 'reset', CHARSET_READ]);
+            expect(n2.app()).toEqual(onNext);
+            await until(() => n1.closed() > 0);
+            expect(n1.closed()).toBe(1);
+            expect(stats(cluster, 1)).toMatchObject({ used: 0, idle: 0 });
         });
 });
 

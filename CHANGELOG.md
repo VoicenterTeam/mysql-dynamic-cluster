@@ -10,6 +10,14 @@
   change the charset, such as `SET NAMES`, and after some logins. That is one more round
   trip per reset of a dirty connection and per `release()` of a connection of
   `getConnection()`, which the `Com_select` of the server counts.
+- **A failed read-back of the charset counts as not sent.** mysql2 holds the next statement
+  behind that read. When the read fails, such as with the 1047 of a Galera node that left
+  the primary component, mysql2 fails the statement with `code: 'CLIENT_CHARSET_UNKNOWN'`
+  without writing it, and closes the connection. `query()` and `execute()` give that error
+  `sent: false` and try the next node, as the retry rule allows. In `withConnection()`, the
+  statement of `fn` rejects with `sent: false`, and the call does not move: `fn` ran. Other
+  statements of `fn` held behind the same read reject with `MDC_CONNECTION_CLOSED` and
+  `sent: false`.
 - **After a `SET NAMES` or a reset, values in the text are no longer refused** with
   `MDC_UNSAFE_CHARSET` (#48): mysql2 reads the charset back and sends in it. A charset
   change mysql2 cannot see, such as a `SET NAMES` run through `EXECUTE` of a prepared
@@ -20,11 +28,19 @@
   `MDC_UNSAFE_COMMENT_VALUE` as for their own check (#134), with `sent: false`, before any
   node. `cause` holds the `TypeError` of sql-escaper. A `?` or a `:name` further inside
   MariaDB's `/*M! */` is now replaced, as sql-escaper reads that comment as code.
+- **Two more `TypeError`s of sql-escaper 1.10 reach `query()`.** `SET ?` with an empty object
+  or a `Date` throws "an object expanded into key = value pairs has no column to set". A raw
+  value, one with `toSqlString()`, whose text forms `/*` with the text beside its `?`, such as
+  `*2` in `SELECT 1/?`, throws "argument sql has a placeholder at position N whose value
+  forms /* or -- ...". `query()` rejects with that `TypeError` as it is, with no `code`,
+  `sent` or `nodeId`, and asks no node. Before, the text went to the node, which answered
+  with a syntax error, 1064, and `sent: true`.
 - **`execute()` with more values than its statement has `?` now rejects.** mysql2 3.25
   refuses it after the prepare, before the execute is sent, with a `RangeError` "Too many
   bind parameters: expected at most N, received M" and no `code`. The rejection has
-  `sent: true`, as the prepare went out, so no other node is tried. Before, the extra
-  values were dropped.
+  `sent: true`, as the statement was handed to mysql2, so no other node is tried. That holds
+  when mysql2 had the prepare in its cache too, and sent nothing for the call. Before, the
+  extra values were dropped. `conn.execute()` of `withConnection()` rejects the same way.
 
 ### Added
 
@@ -39,7 +55,8 @@
   without TLS, so a `caching_sha2_password` login on a server with no cached entry for the
   user failed. The package sets `allowPublicKeyRetrieval: true` by default, so logins work
   as before. mysql2 cannot check a key it gets that way: set it to `false`, with `ssl` or
-  `serverPublicKey`, to avoid that. See
+  `serverPublicKey`, to avoid that. A host sets `ssl: false` to turn off the `ssl` of
+  `defaultPoolSettings`. See
   [configuration.md](docs/configuration.md#ssl-serverpublickey-and-allowpublickeyretrieval).
 
 
