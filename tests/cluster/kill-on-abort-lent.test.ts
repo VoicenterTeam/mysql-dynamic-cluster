@@ -321,6 +321,21 @@ describe('killOnAbort of withConnection()', () => {
 
     // The bound the kill gets, not a wait of 10 s: the row above shows that a bound ends a kill
     // with no answer
+    it('gives the kill 10 s at most, also for a call with a longer timeout', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+            .mockResolvedValue('timed out' as never);
+
+        const { error, reason, outcome } =
+            await abortedCall(node, cluster, { killOnAbort: true, timeout: 60000 });
+
+        expect(error).toBe(reason);
+        expect(killQuery).toHaveBeenCalledTimes(1);
+        expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 10000);
+        expect(outcome.kill).toBe('timed out');
+    });
+
     // A pool called directly skips the check of the cluster: the pool caps the bound itself
     it('caps a killTimeout above 10 s that reached the pool without the check of the cluster',
         async () => {
@@ -338,21 +353,6 @@ describe('killOnAbort of withConnection()', () => {
 
             expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 10000);
         });
-
-    it('gives the kill 10 s at most, also for a call with a longer timeout', async () => {
-        const node = await listen();
-        const cluster = await connectCluster(node);
-        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
-            .mockResolvedValue('timed out' as never);
-
-        const { error, reason, outcome } =
-            await abortedCall(node, cluster, { killOnAbort: true, timeout: 60000 });
-
-        expect(error).toBe(reason);
-        expect(killQuery).toHaveBeenCalledTimes(1);
-        expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 10000);
-        expect(outcome.kill).toBe('timed out');
-    });
 
     it('tells "failed" when no connection to the node opens for the KILL', async () => {
         const node = await listen();
