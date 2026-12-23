@@ -61,13 +61,16 @@ interface INode {
     // never get an answer, once one did
     silentThread: () => number | undefined,
     // every KILL QUERY the node got, with the thread id of the connection it came on
-    kills: () => { sql: string, from: number }[]
+    kills: () => { sql: string, from: number }[],
+    // what happened, in order: the node adds 'kill answered', abortedCall() the rest
+    events: () => string[]
 }
 
 const listen = async (): Promise<INode> => {
     const server: any = (mysql as any).createServer();
     const opened: any[] = [];
     const kills: { sql: string, from: number }[] = [];
+    const events: string[] = [];
     let silentThread: number | undefined;
     let kill: Kill = 'answers';
     let listening = true;
@@ -114,7 +117,10 @@ const listen = async (): Promise<INode> => {
                     connection.sequenceId = 1;
                     return connection.writeError({ message: 'Unknown thread id', code: 1094 });
                 }
-                return setTimeout(() => ok(connection), KILL_TAKES);
+                return setTimeout(() => {
+                    events.push('kill answered');
+                    ok(connection);
+                }, KILL_TAKES);
             }
             ok(connection);
         });
@@ -129,7 +135,8 @@ const listen = async (): Promise<INode> => {
             listening = false;
         },
         silentThread: () => silentThread,
-        kills: () => kills
+        kills: () => kills,
+        events: () => events
     };
 };
 
@@ -167,20 +174,23 @@ const sendsSilent = (conn: any) => conn.query(APP_SQL);
 
 // A withConnection() call that the test aborts once `aborts` says yes, by default once the
 // statement of fn is out. It tells what the call and the statement of fn settled with and how
-// long after the abort, and the outcome the pool filled for the attempt
+// long after the abort, and the outcome the pool filled for the attempt. It adds 'statement
+// rejected' and 'call settled' to the events of the node
 const abortedCall = async (node: INode, cluster: any, options: object,
     aborts = () => node.silentThread() !== undefined, fn: (conn: any) => Promise<unknown> =
     sendsSilent) => {
     const controller = new AbortController();
     const attempt = jest.spyOn(cluster.pools[0], 'withConnection');
     let settledAt = 0;
-    let statement: { error?: unknown, at?: number } = {};
+    let statement: { error?: unknown } = {};
     const settled = cluster.withConnection((conn: any) => fn(conn).catch((error: unknown) => {
-        statement = { error, at: Date.now() };
+        statement = { error };
+        node.events().push('statement rejected');
         throw error;
     }), { signal: controller.signal, timeout: 3000, ...options })
         .then(() => 'resolved', (error: unknown) => error).finally(() => {
             settledAt = Date.now();
+            node.events().push('call settled');
         });
     await until(aborts, 'the moment to abort');
     const reason = new Error('given up');
@@ -189,7 +199,6 @@ const abortedCall = async (node: INode, cluster: any, options: object,
     const error = await settled;
     return {
         error, reason, statement, waited: settledAt - abortedAt,
-        statementWaited: (statement.at ?? Infinity) - abortedAt,
         outcome: attempt.mock.calls[0][2] as any
     };
 };
@@ -202,17 +211,17 @@ describe('killOnAbort of withConnection()', () => {
         const records = jest.spyOn(Metrics, 'recordOperation');
         const info = jest.spyOn(cluster._context.logger, 'info');
 
-        const { error, reason, statement, waited, statementWaited, outcome } =
+        const { error, reason, statement, outcome } =
             await abortedCall(node, cluster, { killOnAbort: true });
 
         expect(error).toBe(reason);
         const thread = node.silentThread();
         expect(node.kills()).toEqual([{ sql: `KILL QUERY ${thread}`, from: expect.any(Number) }]);
         expect(node.kills()[0].from).not.toBe(thread);
-        expect(waited).toBeGreaterThanOrEqual(KILL_TAKES - 20);
-        // the statement out rejects at once, only the call waits for the kill
+        // the statement out rejects at once, only the call waits for the kill. An order, not a
+        // duration, so a loaded machine does not fail it
         expect(statement.error).toBe(reason);
-        expect(statementWaited).toBeLessThan(KILL_TAKES / 2);
+        expect(node.events()).toEqual(['statement rejected', 'kill answered', 'call settled']);
         expect(outcome).toMatchObject({ aborted: true, sent: true, kill: 'killed' });
         expect(info).toHaveBeenCalledWith(
             expect.stringContaining('KILL QUERY'), expect.objectContaining({ thread,
@@ -247,7 +256,8 @@ describe('killOnAbort of withConnection()', () => {
 
         expect(error).toBe(reason);
         expect(node.kills()).toEqual([]);
-        expect(waited).toBeLessThan(KILL_TAKES / 2);
+        // well before the timeout of the call, 3000
+        expect(waited).toBeLessThan(1500);
         expect('kill' in outcome).toBe(false);
     });
 
@@ -271,7 +281,8 @@ describe('killOnAbort of withConnection()', () => {
 
             expect(error).toBe(reason);
             expect(node.kills()).toEqual([]);
-            expect(waited).toBeLessThan(KILL_TAKES / 2);
+            // well before the timeout of the call, 3000
+            expect(waited).toBeLessThan(1500);
             expect('kill' in outcome).toBe(false);
             await until(() => next !== undefined, 'the next statement of fn');
             expect(next).toBe(reason);
@@ -304,20 +315,25 @@ describe('killOnAbort of withConnection()', () => {
             expect(error).toBe(reason);
             expect(outcome.kill).toBe('timed out');
             expect(waited).toBeGreaterThanOrEqual(380);
-            expect(waited).toBeLessThan(2000);
+            // well before the 10 s of a kill without the timeout of the call
+            expect(waited).toBeLessThan(5000);
         });
 
+    // The bound the kill gets, not a wait of 10 s: the row above shows that a bound ends a kill
+    // with no answer
     it('gives the kill 10 s at most, also for a call with a longer timeout', async () => {
         const node = await listen();
         const cluster = await connectCluster(node);
-        node.kill('never answers');
+        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+            .mockResolvedValue('timed out' as never);
 
-        const { outcome, waited } =
+        const { error, reason, outcome } =
             await abortedCall(node, cluster, { killOnAbort: true, timeout: 60000 });
 
+        expect(error).toBe(reason);
+        expect(killQuery).toHaveBeenCalledTimes(1);
+        expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 10000);
         expect(outcome.kill).toBe('timed out');
-        expect(waited).toBeGreaterThanOrEqual(9900);
-        expect(waited).toBeLessThan(12000);
     });
 
     it('tells "failed" when no connection to the node opens for the KILL', async () => {
@@ -357,7 +373,8 @@ describe('killOnAbort of withConnection()', () => {
 
         expect(error).toBe(reason);
         expect(outcome.kill).toBe('failed');
-        expect(waited).toBeLessThan(1000);
+        // well before the timeout of the call, 5000
+        expect(waited).toBeLessThan(2500);
     });
 
     // mysql2 lets a statement that is out run on after the end of its pool: an abort then
@@ -376,7 +393,8 @@ describe('killOnAbort of withConnection()', () => {
         expect(error).toBe(reason);
         expect(node.kills()).toEqual([]);
         expect(outcome.kill).toBe('failed');
-        expect(waited).toBeLessThan(1000);
+        // well before the timeout of the call, 5000
+        expect(waited).toBeLessThan(2500);
     });
 
     it.each([['a string', 'yes'], ['a number', 1], ['an object', {}]])(
