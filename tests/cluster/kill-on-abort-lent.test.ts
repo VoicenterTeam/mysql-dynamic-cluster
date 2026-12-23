@@ -824,9 +824,11 @@ describe('killTimeout of withConnection() as a function, at the start of the kil
         const opens = jest.spyOn(mysql, 'createConnection');
         const killOpens = () => opens.mock.calls
             .filter(([options]) => (options as any).connectTimeout === BOUND).length;
+        // the logins the node answered before the abort
+        let logins = -1;
         let seen: unknown;
         const killTimeout = jest.fn(() => {
-            seen = { killOpens: killOpens(), logins: node.logins() };
+            seen = { killOpens: killOpens(), killLoginSeen: node.logins() > logins };
             return BOUND;
         });
         const controller = new AbortController();
@@ -834,7 +836,7 @@ describe('killTimeout of withConnection() as a function, at the start of the kil
             signal: controller.signal, timeout: 3000, killOnAbort: true, killTimeout
         }).catch((e: unknown) => e);
         await until(() => node.silentThread() !== undefined, 'the statement');
-        const logins = node.logins();
+        logins = node.logins();
         const reason = new Error('given up');
 
         controller.abort(reason);
@@ -842,9 +844,10 @@ describe('killTimeout of withConnection() as a function, at the start of the kil
 
         expect(await settled).toBe(reason);
         expect(calledInAbort).toBe(1);
-        expect(seen).toEqual({ killOpens: 0, logins });
-        // the kill did go, on a connection of its own
+        expect(seen).toEqual({ killOpens: 0, killLoginSeen: false });
+        // the kill did go, on a connection of its own, whose login the node then saw
         expect(killOpens()).toBe(1);
         expect(node.kills()).toHaveLength(1);
+        expect(node.logins()).toBe(logins + 1);
     });
 });
