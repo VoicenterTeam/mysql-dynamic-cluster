@@ -1,6 +1,6 @@
 {
   "name": "@voicenter-team/mysql-dynamic-cluster",
-  "version": "4.4.0",
+  "version": "4.4.1",
   "description": "Galera cluster with implementation of dynamic choose mysql server for queries, caching, hashing it and metrics",
   "homepage": "https://github.com/VoicenterTeam/mysql-dynamic-cluster#readme",
   "bugs": {
@@ -40,8 +40,8 @@
   "dependencies": {
     "@types/ioredis": "^4.28.10",
     "ioredis": "^4.28.3",
-    "mysql2": "^3.24.4",
-    "sql-escaper": "^1.6.0",
+    "mysql2": "~3.24.4",
+    "sql-escaper": "~1.7.0",
     "zod": "^4.6.7"
   },
   "peerDependencies": {

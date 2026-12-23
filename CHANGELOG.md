@@ -1,5 +1,21 @@
 # Changelog
 
+## 4.4.1 (2026-12-23)
+
+The same code as 4.4.0. Only the allowed versions of two dependencies are narrowed to the ones
+4.4.0 was tested with.
+
+### Fixed
+
+- **mysql2 `~3.24.4` and sql-escaper `~1.7.0`**, narrowed from `^3.24.4` and `^1.6.0`. An
+  install without a lockfile picked up mysql2 3.27 and sql-escaper 1.10, which 4.4.0 was not
+  built for. mysql2 3.26 no longer asks a MySQL 8 server for its RSA public key over a
+  connection without TLS, so a `caching_sha2_password` login failed when the server had no
+  cached entry for the account, and 4.4.0 has no setting to allow it. sql-escaper 1.10 refuses
+  some values in comments with its own `TypeError`, without the `MDC_UNSAFE_COMMENT_VALUE` of
+  the package. 4.5.0 supports both versions and adds the settings `ssl`, `serverPublicKey`
+  and `allowPublicKeyRetrieval`.
+
 ## 4.4.0 (2026-12-21)
 
 The same code as 4.4.0-rc.1. vc-dal tested it with its whole test suite and its three-node Galera contract suite, all green. Its MySQL contract suite passed but for one row that counts the statements a call sent, which now sees the session probe of #48. vc-dal has a fix for that row on a branch.
