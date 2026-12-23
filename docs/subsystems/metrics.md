@@ -105,7 +105,7 @@ option of a query gets, per attempt, see
 - `mysql_dynamic_cluster.attempt.step` on
   `mysql_dynamic_cluster.operation.duration` is the step the attempt ended
   in: `queue`, `probe`, `prepare`, `statement`, or `kill` for one that sent
-  the `KILL QUERY` of `killOnAbort` (#219). A failed attempt has
+  the `KILL QUERY` of `killOnAbort` (#219, since 4.5.0). A failed attempt has
   it next to `error.type`, and a successful one has `statement`.
 - `mysql_dynamic_cluster.connection.wait_time` has one record per attempt:
   the time in seconds it waited for a connection, in mysql2's queue or while
@@ -123,7 +123,7 @@ Since 4.3.1-rc.4 (#199) an attempt of `withConnection()` records both too,
 from the same `timing` of the borrow: `queue`, `probe` or `prepare` when the
 borrow failed, and `statement` from the moment `fn` is called, whether or
 not `fn` sends anything. An abort that sent the `KILL QUERY` of
-`killOnAbort` ends it in `kill` (#219). Its records carry no SQL, so no
+`killOnAbort` ends it in `kill` (#219, since 4.5.0). Its records carry no SQL, so no
 `db.operation.name`, on `operation.duration` and on `query.duration` alike:
 `fn` may send any statements. The time of `fn` counts in both.
 

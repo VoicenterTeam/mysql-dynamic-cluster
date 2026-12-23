@@ -76,9 +76,10 @@ contract suite and its three-node Galera contract suite, all green.
   `defaultPoolSettings`. See
   [configuration.md](docs/configuration.md#ssl-serverpublickey-and-allowpublickeyretrieval).
 - **`killTimeout`, an option of `query()`, `execute()` and `withConnection()`.** The ms the
-  `KILL QUERY` of `killOnAbort` may take, its login included. When set, it is the bound of the
-  kill in place of the `timeout` of the call, at most 10 s, which the pool keeps
-  for a caller of a pool too. Left out, the bound stays as it was. This lets a call with `timeout: 0` keep a kill that hangs short.
+  `KILL QUERY` of `killOnAbort` may take, its login included. When set, it replaces the
+  `timeout` of the call as the bound of the kill. The bound is at most 10 s either way, also
+  for a call made on a pool directly. Left out, the bound stays as it was. This lets a call
+  with `timeout: 0` keep a kill that hangs short.
   - An integer from 1 to 10000, both ends valid, so `1` is taken as 1 ms. Any other value
     but `undefined` or `null` rejects with the `TypeError` `query: options.killTimeout must
     be an integer from 1 to 10000`, or `withConnection: ...`, with `sent: false`, before any

@@ -705,7 +705,7 @@ The package exports `IQueryTiming` and `QueryStep` as types:
 | `step` | Where the last attempt ended, see the next table. |
 | `queuedMs` | The time the call waited for a connection, summed over every node it tried. In milliseconds, with a fraction: it comes from a monotonic clock. |
 | `nodeId` | The node of the last attempt. |
-| `kill` | How the `KILL QUERY` of `killOnAbort` ended, when the last attempt sent one: `killed`, `gone`, `timed out` or `failed`. Left out otherwise (#219). |
+| `kill` | How the `KILL QUERY` of `killOnAbort` ended, when the last attempt sent one: `killed`, `gone`, `timed out` or `failed`. Left out otherwise. Since 4.5.0 (#219). |
 
 | `step` | The last attempt ended |
 | --- | --- |
