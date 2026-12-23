@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.6.0-rc.1 (2026-12-23)
 
 ### Added
 
