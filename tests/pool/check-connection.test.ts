@@ -145,7 +145,7 @@ describe('the check connection: what it is opened with', () => {
         expect(createConnection.mock.calls).toEqual([[ofThePool]]);
         expect(ofThePool).toStrictEqual({
             host: 'db.example', port: 3306, user: 'u', password: 'p', database: 'd',
-            flags: ['-FOUND_ROWS']
+            allowPublicKeyRetrieval: true, flags: ['-FOUND_ROWS']
         });
     });
 

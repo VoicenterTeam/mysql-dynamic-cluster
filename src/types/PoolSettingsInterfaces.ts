@@ -1,3 +1,4 @@
+import type { ConnectionOptions } from 'mysql2';
 import { ILoadFactorParams, IValidatorParams } from "./PoolInterfaces";
 
 export interface ITimerCheckRange {
@@ -71,7 +72,16 @@ interface IPoolSettings {
     idleTimeout?: number,
     idleCheckInterval?: number,
     // mysql2 connection flags, such as ['-CLIENT_QUERY_ATTRIBUTES']. Passed to mysql2 as they are
-    flags?: string | string[]
+    flags?: string | string[],
+    // mysql2's TLS options of every connection: an object of TLS options, or 'Amazon RDS'.
+    // Left out: no TLS
+    ssl?: ConnectionOptions['ssl'],
+    // The RSA public key of the server, as PEM text, a Buffer or a KeyObject. mysql2 encrypts
+    // the password with it for caching_sha2_password and sha256_password without TLS
+    serverPublicKey?: ConnectionOptions['serverPublicKey'],
+    // Whether mysql2 may ask the server for that key over a connection without TLS. Left
+    // out: true, as mysql2 did before 3.26. The key it gets cannot be checked
+    allowPublicKeyRetrieval?: boolean
 }
 
 export interface IDefaultUserPoolSettings extends IPoolSettings {
@@ -115,5 +125,6 @@ export interface IDefaultPoolSettings extends IPoolSettings {
     minConnections: number,
     idleTimeout: number,
     idleCheckInterval: number,
+    allowPublicKeyRetrieval: boolean,
     timezone?: string
 }

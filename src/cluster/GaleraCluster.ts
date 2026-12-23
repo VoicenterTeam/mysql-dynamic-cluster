@@ -528,13 +528,18 @@ export class GaleraCluster {
             }
         }
         // What _formatSQL throws, such as the error of a toSqlString() of a value, is a failed
-        // query too. A falsy one as well
+        // query too. A falsy one as well. sql-escaper's refusal of the values for a comment a
+        // server can skip is the refusal of #134
         const formatSQL = (): string => {
             try {
                 return this._formatSQL(sql, values);
             } catch (formatError) {
-                record(undefined, formatError || {});
-                throw formatError;
+                const unsafeComment = GaleraCluster._escaperRefusal(sql, formatError);
+                const error = unsafeComment === undefined ? formatError
+                    : Object.assign(new Error(unsafeComment),
+                        { code: 'MDC_UNSAFE_COMMENT_VALUE', sent: false, cause: formatError });
+                record(undefined, error || {});
+                throw error;
             }
         };
 
@@ -985,7 +990,7 @@ export class GaleraCluster {
 
     /**
      * Each :name of the text whose key the object has as its own, in order. The text is read as
-     * sql-escaper 1.7 reads it for a ?, see _contextEnd(): a :name inside a comment is text and
+     * sql-escaper 1.10 reads it for a ?, see _contextEnd(): a :name inside a comment is text and
      * is left out, one inside /*! *\/ or /*+ *\/ is code, as sql-escaper treats a ? there, and
      * one inside quotes or backticks comes with quoted: true
      * @param sql MySQL query
@@ -1022,7 +1027,7 @@ export class GaleraCluster {
 
     /**
      * The end of the string, identifier or comment that opens at position, or -1 for code. A
-     * port of skipSqlContext of sql-escaper 1.7, without ANSI_QUOTES. Unterminated, a context
+     * port of skipSqlContext of sql-escaper 1.10, without ANSI_QUOTES. Unterminated, a context
      * runs to the end of the text
      * @param sql MySQL query
      * @param position where a context may open
@@ -1064,11 +1069,43 @@ export class GaleraCluster {
             return Number.isNaN(afterDash) || afterDash <= 32 ? lineEnd(position + 2) : -1;
         }
         if (char === '/' && next === '*') {
-            // /*! and /*+ are code, as for a ? in sql-escaper
+            // /*! and /*+ are code, as for a ? in sql-escaper. So is MariaDB's /*M!, mostly
             const marker = sql[position + 2];
             if (marker === '!' || marker === '+') return -1;
+            if (marker === 'M' && sql[position + 3] === '!') {
+                return GaleraCluster._mariaDbCommentEnd(sql, position);
+            }
             const commentEnd = sql.indexOf('*/', position + 2);
             return commentEnd === -1 ? length : commentEnd + 2;
+        }
+        return -1;
+    }
+
+    /**
+     * The end of the MariaDB comment /*M! at opener where sql-escaper 1.10 reads it as a plain
+     * comment, or -1 where it reads it as code, as MariaDB runs it. A port of its
+     * plainMariaDbCommentEnd without the SQL modes: a plain comment only when its first *\/
+     * is followed by a *, and no string, identifier or line comment in it holds a *\/, or a /*
+     * when the comment has a version of five digits or more
+     * @param sql MySQL query
+     * @param opener where the /*M! starts
+     * @private
+     */
+    private static _mariaDbCommentEnd(sql: string, opener: number): number {
+        let versionStart = opener + 4;
+        if (sql[versionStart] === '!') versionStart++;
+        let digitsEnd = versionStart;
+        while (/\d/.test(sql.charAt(digitsEnd))) digitsEnd++;
+        const versioned = digitsEnd - versionStart >= 5;
+        for (let position = versionStart; position < sql.length; position++) {
+            const pair = sql.slice(position, position + 2);
+            if (pair === '*/') return sql[position + 2] === '*' ? position + 2 : -1;
+            if (pair === '/*') return -1;
+            const contextEnd = GaleraCluster._contextEnd(sql, position);
+            if (contextEnd === -1) continue;
+            const inside = sql.slice(position + 1, contextEnd);
+            if (inside.includes('*/') || (versioned && inside.includes('/*'))) return -1;
+            position = contextEnd - 1;
         }
         return -1;
     }
@@ -1085,8 +1122,8 @@ export class GaleraCluster {
     /**
      * Why the values written into the text can change how a server reads a comment it can
      * skip (#134), as the message of the error, or undefined. Such a comment is /*+ *\/,
-     * MariaDB's /*M! *\/, also a bare one, which MariaDB runs as code and sql-escaper reads as
-     * a comment, or /*! with a version, or with a placeholder that can write one. The text of
+     * MariaDB's /*M! *\/, also a bare one, which MariaDB runs as code and MySQL skips, or /*!
+     * with a version, or with a placeholder that can write one. The text of
      * the app is searched as it is, also inside strings and other comments. The server ends
      * such a comment at the first *\/ after it, or the end of the text, unless a /* stands
      * before that *\/: a skipped comment takes it as a nested one, and ends at a later *\/.
@@ -1096,10 +1133,11 @@ export class GaleraCluster {
      *   written
      * - A value that adds a /* or a *\/: it can end such a comment, or open one nested in it
      * @param sql MySQL query
-     * @param formatted the text with the values written into it
+     * @param formatted the text with the values written into it. undefined: sql-escaper
+     * refused to write them for a comment a server can skip, see _escaperRefusal()
      * @private
      */
-    private static _unsafeComment(sql: string, formatted: string): string | undefined {
+    private static _unsafeComment(sql: string, formatted?: string): string | undefined {
         if (formatted === sql) return undefined;
         // a context that never ends runs past the end of sql
         const text = sql + ' ';
@@ -1125,12 +1163,34 @@ export class GaleraCluster {
             }
         }
         const marks = GaleraCluster._marks;
-        if (skipped && (marks(formatted, '/*') > marks(sql, '/*')
-            || marks(formatted, '*/') > marks(sql, '*/'))) {
+        if (formatted === undefined || (skipped && (marks(formatted, '/*') > marks(sql, '/*')
+            || marks(formatted, '*/') > marks(sql, '*/')))) {
             return "query: a value holds /* or */ in a statement with a /*+ */ or /*!NNNNN */ " +
                 "comment, which the server can read as the end of that comment";
         }
         return undefined;
+    }
+
+    // The refusals of sql-escaper's format() for a comment a server can skip: a value that
+    // forms /* or */ in it, a placeholder in its version, text in it that servers read
+    // differently. sql-escaper throws them as a TypeError with no code
+    private static readonly _escaperComment =
+        /^argument sql has .*(executable comment|optimizer hint|\/\*\/ at position)/;
+
+    /**
+     * The message of MDC_UNSAFE_COMMENT_VALUE for an error of sql-escaper's format() that
+     * refuses the values for a comment a server can skip (#134), or undefined for any other
+     * error, such as one a toSqlString() of a value threw. The message says that the text
+     * reads differently, as _unsafeComment() does, or else that a value holds /* or *\/
+     * @param sql MySQL query
+     * @param error what format() threw
+     * @private
+     */
+    private static _escaperRefusal(sql: string, error: unknown): string | undefined {
+        if (!(error instanceof TypeError) || !GaleraCluster._escaperComment.test(error.message)) {
+            return undefined;
+        }
+        return GaleraCluster._unsafeComment(sql);
     }
 
     /**
@@ -1517,7 +1577,15 @@ export class GaleraCluster {
                     `:${quoted.key}`), { code: 'MDC_QUOTED_PLACEHOLDER' }) };
             }
         }
-        const formatted = this._formatSQL(sql, values);
+        let formatted: string;
+        try {
+            formatted = this._formatSQL(sql, values);
+        } catch (formatError) {
+            const refused = GaleraCluster._escaperRefusal(sql, formatError);
+            if (refused === undefined) throw formatError;
+            return { refusal: Object.assign(new Error(refused),
+                { code: 'MDC_UNSAFE_COMMENT_VALUE', cause: formatError }) };
+        }
         const unsafeComment = GaleraCluster._unsafeComment(sql, formatted);
         if (unsafeComment) {
             return { refusal: Object.assign(new Error(unsafeComment),

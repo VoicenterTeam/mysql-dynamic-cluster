@@ -79,7 +79,7 @@ Sibling docs: [architecture.md](architecture.md), [configuration.md](configurati
   database differs, and a reset bounded by `resetTimeout` only for a dirty
   connection, see
   [subsystems/pool.md](subsystems/pool.md#the-session-of-a-connection).
-- **Requires mysql2 >= 3.23.3** (package floor is `^3.24.4`). Older mysql2
+- **Requires mysql2 >= 3.23.3** (package floor is `^3.27.0`). Older mysql2
   shares one config object across the pool and `changeUser` writes the
   database into it, so after a failed database override every replacement
   connection pointed at the bad database. 3.23.3 copies the config per

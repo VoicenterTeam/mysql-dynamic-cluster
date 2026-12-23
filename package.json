@@ -40,8 +40,8 @@
   "dependencies": {
     "@types/ioredis": "^4.28.10",
     "ioredis": "^4.28.3",
-    "mysql2": "^3.24.4",
-    "sql-escaper": "^1.6.0",
+    "mysql2": "^3.27.0",
+    "sql-escaper": "^1.10.5",
     "zod": "^4.6.7"
   },
   "peerDependencies": {

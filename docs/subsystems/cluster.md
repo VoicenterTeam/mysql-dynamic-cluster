@@ -356,10 +356,12 @@ more than put a quoted value in place of each `?` (#121):
 - An object with a `toSqlString()` function is written as raw SQL, a named value too.
 - A `?` inside `'...'`, `"..."`, backticks or a comment (`#`, `-- `, `/* */`) is left alone,
   since sql-escaper 1.6. The exception is `/*! ... */` and `/*+ ... */`: sql-escaper treats
-  those as code, so a `?` there is replaced. `query()` refuses values that can change how
-  a server reads such a comment, see the next item. 1.5.x also replaced one inside `"..."` or after `#`, so every value
-  after it moved one place. mysql2 3.24 allows 1.5.1, so the package depends on
-  `sql-escaper ^1.6.0` and calls it itself: `query()` leaves such a `?` alone whatever copy
+  those as code, so a `?` there is replaced. Since sql-escaper 1.10 so is MariaDB's
+  `/*M! ... */`, unless its first `*/` is followed by a `*`. `query()` refuses values that
+  can change how a server reads such a comment, see the next item. 1.5.x also replaced one
+  inside `"..."` or after `#`, so every value after it moved one place. mysql2 3.24 allows
+  1.5.1, so the package depends on
+  `sql-escaper ^1.10.5` and calls it itself: `query()` leaves such a `?` alone whatever copy
   mysql2 gets. npm usually resolves the fixed copy for mysql2 too. An app that depends on a
   sql-escaper below 1.6 itself keeps that copy for mysql2 (npm then nests the newer one under
   this package), so `mysql2.format()` and `mysql2.escape()` called by the app directly still
@@ -367,13 +369,14 @@ more than put a quoted value in place of each `?` (#121):
 - A `:name` of the object inside quotes or backticks makes `query()` reject with
   `MDC_QUOTED_PLACEHOLDER` before any node is asked: write `= :name`, never `':name'`
   (see [named values](../configuration.md#named-values)). One in a comment stays text, one
-  in `/*! */` or `/*+ */` is replaced, as a `?` there. The server may read such a comment as
-  a plain one: a `*/` inside a value ends it, and a skipped `/*!NNNNN */` takes a `/*`, of a
+  in `/*! */`, `/*+ */` or `/*M! */` is replaced, as a `?` there. The server may read such a
+  comment as a plain one: a `*/` inside a value ends it, and a skipped `/*!NNNNN */` takes a
+  `/*`, of a
   value or of the app, as the start of a nested comment. Keep values out of comments. Since 4.1.1
   `query()` rejects with `MDC_UNSAFE_COMMENT_VALUE` before any node is asked, with one metric
   record, in two cases (`_unsafeComment()`, #134), each with its own message. The text of the
   app is searched as it is, also inside strings, for `/*+`, for MariaDB's `/*M!` (a bare one
-  too: MariaDB runs it as code, sql-escaper reads it as a comment), and for `/*!` followed by
+  too: MariaDB runs it as code, MySQL skips it), and for `/*!` followed by
   a digit, or by a `?` or a `:`, whose value can write the version. Up to its first `*/`,
   such a comment is called its first part below. A skipped comment does not always end
   there: it takes a `/*` in it, also one inside a string, as the start of a nested comment,
@@ -391,10 +394,20 @@ more than put a quoted value in place of each `?` (#121):
   - Then: the text holds such a comment and the values add a `/*` or a `*/` to it: either
     count is higher in the formatted text than in the text of the app, wherever the value
     stands.
+  - Since sql-escaper 1.10, its `format()` refuses some `?` values itself, with a
+    `TypeError`: a value that forms `/*` or `*/` inside `/*!`, `/*+` or `/*M!`, a bare
+    `/*!` too, a `?` in the version of such a comment, and text in it that servers read
+    differently. `query()` and `conn.query()` of `withConnection()` turn that error into
+    `MDC_UNSAFE_COMMENT_VALUE`, `_escaperRefusal()`. The message is the first one when the
+    text reads differently, else the second, and `cause` holds the `TypeError` with the
+    position. So a `?` whose value has a `*/` in a bare `/*! */` or in `/*! 99999 */`, and
+    a `?` right after `/*M!`, are refused, where 4.5.0-rc.1 wrote them. A `:name` there is
+    written by the package, as before.
 
   MySQL 8.0.42 ended such a comment inside the value in every position of `/*+ */` and in
   `/*!99999 */`. It runs `/*! */` and `/*!80000 */` as code and keeps the quotes of the value
-  there, so `/*! */` alone does not trigger the check. MariaDB skips a `/*!NNNNN */` with a
+  there, so `/*! */` alone does not trigger the check (sql-escaper refuses a `?` with a
+  `*/` there, see above). MariaDB skips a `/*!NNNNN */` with a
   version from 50700 to 99999, and runs its own `/*M!NNNNNN */` up to its version.
   `execute()` is not checked.
 - Only `execute()` keeps the values out of the text.
@@ -1019,9 +1032,16 @@ MySQL 8 setup whose app runs no `SET NAMES` is not one of them.
   the charset of the session too. A reset gives the session the defaults
   of the server, and puts the charset number of the login back on the
   connection, since mysql2 keeps the last one. On a default MySQL 8 both
-  are utf8mb4. On a server whose default charset is one of the five below,
-  a connection refuses values in the text after its first reset. The call is
-  refused with `MDC_UNSAFE_CHARSET` when the two differ and either is
+  are utf8mb4. Since mysql2 3.26.2, mysql2 then reads `character_set_client`
+  back with `SELECT @@character_set_client` and sends in what it read. It
+  does the same after a statement that may change it, such as
+  `SET NAMES`, also when the reply is an error. So the two agree after
+  such a statement and after a reset. That holds on a server whose
+  default charset is one of the five below too, where a connection
+  refused values in the text after its first reset before. The check
+  still refuses a charset mysql2 did not see change, such as a `SET NAMES`
+  run through `EXECUTE` of a prepared statement. The call is refused with
+  `MDC_UNSAFE_CHARSET` when the two differ and either is
   `big5`, `cp932`, `gbk`, `sjis` or `gb18030`. `query()` refuses only a
   state it knows to be unsafe, so a charset the probe could not read lets
   the call through, as an unknown mode did before.

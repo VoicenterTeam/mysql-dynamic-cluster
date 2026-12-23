@@ -252,18 +252,11 @@ describe('everything else is written as before', () => {
             "SELECT '*/ , 1 AS injected -- ' AS a"],
         ['a */ in a statement with a plain /* */ comment', 'SELECT /* note */ ? AS a', [CLOSE],
             "SELECT /* note */ '*/ , 1 AS injected -- ' AS a"],
-        // the server runs /*! */: the quotes of the value hold
-        ['a */ in /*! */', 'SELECT 2 AS a /*! , ? AS b */', [CLOSE],
-            "SELECT 2 AS a /*! , '*/ , 1 AS injected -- ' AS b */"],
+        // the server runs /*! */: the quotes of the value hold. The package writes a :name
         ['a :name with */ in /*! */', 'SELECT 2 AS a /*! , :v AS b */', { v: CLOSE },
             "SELECT 2 AS a /*! , '*/ , 1 AS injected -- ' AS b */"],
-        // /*! with a space before the digits is run as code too
-        ['a */ in /*! 99999 */', 'SELECT 2 AS a /*! 99999 , ? AS b */', [CLOSE],
-            "SELECT 2 AS a /*! 99999 , '*/ , 1 AS injected -- ' AS b */"],
         // a /*+ inside a value is a string to the server
-        ['a value holding /*+', 'SELECT ? AS a', ['/*+ x */'], "SELECT '/*+ x */' AS a"],
-        // sql-escaper reads /*M! as a plain comment: a ? in it stays text
-        ['a ? inside /*M! */', 'SELECT 2 AS a /*M!? */', [999999], 'SELECT 2 AS a /*M!? */']
+        ['a value holding /*+', 'SELECT ? AS a', ['/*+ x */'], "SELECT '/*+ x */' AS a"]
     ])('%s', async (_where, sql, values, expected) => {
         const { sent } = makeCluster();
         expect(await sent(sql, values)).toBe(expected);
@@ -273,6 +266,44 @@ describe('everything else is written as before', () => {
         const { cluster, poolQuery } = makeCluster();
         await cluster.execute('SELECT 1 AS a /*+ ? */', [CLOSE]);
         expect(poolQuery.mock.calls[0][0]).toBe('SELECT 1 AS a /*+ ? */');
+    });
+});
+
+// sql-escaper 1.10 refuses to write these ? itself: a value that forms */ inside /*! */, also
+// with a space before the digits, and a ? where /*M! has its version. query() refuses them
+// with its own code, before any node, and keeps the TypeError of sql-escaper as the cause
+describe('refused by sql-escaper since 1.10, with the code of the package', () => {
+    it.each([
+        ['a */ in /*! */', 'SELECT 2 AS a /*! , ? AS b */', [CLOSE]],
+        ['a */ in /*! 99999 */', 'SELECT 2 AS a /*! 99999 , ? AS b */', [CLOSE]],
+        ['a ? inside /*M! */', 'SELECT 2 AS a /*M!? */', [999999]]
+    ])('%s', async (_where, sql, values) => {
+        const { cluster, poolQuery } = makeCluster();
+        const lookup = jest.spyOn(cluster as any, '_getActivePools');
+
+        const error = await cluster.query(sql, values as any, { redis: true })
+            .catch(thrown => thrown);
+
+        expect(error.code).toBe('MDC_UNSAFE_COMMENT_VALUE');
+        expect(error.sent).toBe(false);
+        expect(error.message).toBe(MESSAGE);
+        expect(error.cause).toBeInstanceOf(TypeError);
+        expect(lookup).not.toHaveBeenCalled();
+        expect(Redis.get).not.toHaveBeenCalled();
+        expect(poolQuery).not.toHaveBeenCalled();
+        expect(Metrics.recordQuery).toHaveBeenCalledTimes(1);
+        const [[, options]] = (Metrics.recordQuery as jest.Mock).mock.calls;
+        expect(options.error).toBe(error);
+    });
+
+    it('another error of a value comes back as it is', async () => {
+        const { cluster } = makeCluster();
+        const thrown = new TypeError('toSqlString failed');
+        const value = { toSqlString: () => { throw thrown; } };
+
+        const error = await cluster.query('SELECT 1 /*+ ? */', [value]).catch(e => e);
+
+        expect(error).toBe(thrown);
     });
 });
 

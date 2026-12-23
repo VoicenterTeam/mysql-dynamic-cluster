@@ -64,11 +64,15 @@ const status = (connections: number) => [
     { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
 ];
 
-// The answer to a prepare of the protocol: a statement with no columns and no parameters,
-// in the shape writePacket() of mysql2's server class takes
-const prepareOk = (statementId: number) => {
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (statementId: number, sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(statementId, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -77,6 +81,11 @@ const prepareOk = (statementId: number) => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 // What a node does with the call of the app. It answers everything else, the prepare of
@@ -139,9 +148,10 @@ const listen = async (connections: number): Promise<INode> => {
             if (mode === 'hangs up on the statement') return connection.stream.destroy();
             ok(connection);
         };
-        connection.on('stmt_prepare', () => {
+        connection.on('stmt_prepare', (sql: string) => {
             connection.sequenceId = 1;
-            connection.writePacket(prepareOk(++statements));
+            connection.writePacket(prepareOk(++statements, sql));
+            prepareEnd(connection, sql);
         });
         connection.on('stmt_execute', () => {
             note('execute');
@@ -269,7 +279,7 @@ describe('an aborted call leaves no timer', () => {
 
     it('execute(): the statement, its prepare answered', async () => {
         const order = await aborted('ignores the statement', (cluster, signal) =>
-            cluster.execute(APP_SQL, [1], { signal, timeout: LATER }));
+            cluster.execute(APP_SQL, [], { signal, timeout: LATER }));
         expect(order).toEqual(['execute']);
     });
 
@@ -367,7 +377,7 @@ describe('a command that runs out of its timeout', () => {
             const { cluster, n1, n2 } = await twoNodes();
             n1.become('ignores the statement');
 
-            const { error } = await settle(cluster.execute(APP_SQL, [1], {
+            const { error } = await settle(cluster.execute(APP_SQL, [], {
                 timeout: SHORT, maxRetry: 2
             }));
             await until(() => n1.open() === 0, 'the connection to close');

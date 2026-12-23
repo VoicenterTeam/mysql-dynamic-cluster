@@ -124,7 +124,8 @@ describe('a pool without flags in its settings', () => {
         const { flags, ...probeOptions } = createConnection.mock.calls[0][0];
         expect(flags).toEqual(OFF);
         expect(probeOptions).toStrictEqual({
-            host: 'node-a', port: 3307, user: 'u', password: 'secret-password', database: 'd'
+            host: 'node-a', port: 3307, user: 'u', password: 'secret-password', database: 'd',
+            allowPublicKeyRetrieval: true
         });
 
         probe().emit('connect', { serverVersion: '8.0.36', capabilityFlags: -1 });
@@ -152,7 +153,7 @@ describe('a pool without flags in its settings', () => {
 
         expect(createPoolOptions()).toStrictEqual({
             host: 'node-a', port: 3306, user: 'u', password: 'secret-password', database: 'd',
-            connectionLimit: 10, maxPreparedStatements: 100
+            allowPublicKeyRetrieval: true, connectionLimit: 10, maxPreparedStatements: 100
         });
         expect(probe().end).toHaveBeenCalledTimes(1);
     });

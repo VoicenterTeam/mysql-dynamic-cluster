@@ -140,8 +140,9 @@ describe('values that take no named pass are not checked', () => {
 describe('the walker reads the text as sql-escaper reads it for a ?', () => {
     it('over random texts', () => {
         const walk = (GaleraCluster as any)._namedPlaceholders;
+        // /*M!: MariaDB's comment, which sql-escaper 1.10 mostly reads as code
         const ALPHABET = ["'", '"', '`', '#', '-', '/', '*', '!', '+', '\\', '\n', '\t', '\r', '\0',
-            ' ', 'a', 'b', ':p '];
+            ' ', 'a', 'b', ':p ', '/*M!'];
         // mulberry32: every run walks the same texts
         let seed = 131;
         const random = () => {
@@ -151,8 +152,10 @@ describe('the walker reads the text as sql-escaper reads it for a ?', () => {
             return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
         };
         const mismatches: object[] = [];
-        const seen = { code: 0, quoted: 0, comment: 0 };
-        for (let run = 0; run < 20000; run++) {
+        const seen = { code: 0, quoted: 0, comment: 0, refused: 0 };
+        // 20000 texts compared. format() of sql-escaper 1.10 refuses some texts whatever the
+        // values, such as a ? in the version of /*!: no reference for them, so they are counted
+        for (let compared = 0; compared < 20000;) {
             let text = '';
             const length = 1 + Math.floor(random() * 16);
             for (let i = 0; i < length; i++) text += ALPHABET[Math.floor(random() * ALPHABET.length)];
@@ -160,7 +163,17 @@ describe('the walker reads the text as sql-escaper reads it for a ?', () => {
             const count = twin.split('?').length - 1;
             // the k-th marker stands for the k-th ? format() replaced
             const markers = Array.from({ length: count }, (_, k) => ({ toSqlString: () => `@${k}@` }));
-            const out: string = format(twin, markers);
+            let out: string;
+            try {
+                out = format(twin, markers);
+            } catch (refusal) {
+                const ofEscaper = refusal instanceof TypeError
+                    && refusal.message.startsWith('argument sql ');
+                if (!ofEscaper) throw refusal;
+                seen.refused++;
+                continue;
+            }
+            compared++;
             const replaced: number[] = [];
             const marker = /@\d+@/g;
             let shift = 0;

@@ -94,6 +94,10 @@ export class Pool {
     // mysql2's timezone of every connection to this node, the one of the cluster. Left out
     // of the options when not set, so mysql2 keeps its 'local'
     private readonly _timezone?: string;
+    // mysql2's ssl, serverPublicKey and allowPublicKeyRetrieval of every connection to this
+    // node. ssl and serverPublicKey are left out when not set
+    private readonly _security: Pick<IMixedPoolSettings,
+        'ssl' | 'serverPublicKey' | 'allowPublicKeyRetrieval'>;
     // the statements of execute() mysql2 keeps per connection, see SessionState.executed()
     private readonly _maxPreparedStatements: number;
 
@@ -175,6 +179,13 @@ export class Pool {
         this._redisExpire = settings.redisExpire;
         this._flags = settings.flags;
         this._timezone = settings.timezone;
+        // a Pool built without the settings schema lets mysql2 ask for the key too
+        const { ssl, serverPublicKey, allowPublicKeyRetrieval = true } = settings;
+        this._security = {
+            ...(ssl !== undefined ? { ssl } : {}),
+            ...(serverPublicKey !== undefined ? { serverPublicKey } : {}),
+            allowPublicKeyRetrieval
+        };
 
         this.connectionLimit = settings.connectionLimit;
         // a Pool built without the settings schema still keeps its statements, probes its
@@ -272,7 +283,8 @@ export class Pool {
             user: this._user,
             password: this._password,
             database: this._database,
-            ...(this._timezone !== undefined ? { timezone: this._timezone } : {})
+            ...(this._timezone !== undefined ? { timezone: this._timezone } : {}),
+            ...this._security
         };
     }
 

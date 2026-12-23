@@ -57,16 +57,21 @@ const FIRST = 'UPDATE t SET a = ?';
 const SECOND = 'UPDATE t SET b = ?';
 // answered with a deadlock: the connection is dirty and is reset at its release
 const FAIL = 'UPDATE t SET c = 1';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 // answered with OK
 const OTHER = 'UPDATE t SET d = 1';
 
-// The reply to a prepare: the id of the statement, no columns and no parameters. mysql2 sends
-// the values it was given, whatever count of parameters the reply says. In the shape
-// writePacket() of mysql2's server class takes
-const prepareOk = (statementId: number) => {
-    // the header of 4 bytes, then 0, the id, and zeros for columns, parameters and warnings
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (statementId: number, sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(statementId, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -75,6 +80,11 @@ const prepareOk = (statementId: number) => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 // How the node answers a reset: at once, never, or after some ms with OK or with an error
@@ -153,13 +163,19 @@ const listen = async (): Promise<INode> => {
                 return write(() => connection.writeTextResult(status, columns));
             }
             if (sql === FAIL) return refuse(1213, 'Deadlock');
+            if (sql === CHARSET_READ) {
+                return write(() => connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]));
+            }
             ok();
         };
         connection.on('query', answer);
         connection.on('stmt_prepare', (sql: string) => {
             if (sql.startsWith('SET ')) return answer(sql);
             got.push({ id, what: 'prepare ' + sql });
-            write(() => connection.writePacket(prepareOk(++seen.statements)));
+            write(() => {
+                connection.writePacket(prepareOk(++seen.statements, sql));
+                prepareEnd(connection, sql);
+            });
         });
         connection.on('stmt_execute', () => {
             got.push({ id, what: 'execute' });
@@ -254,9 +270,9 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
             expect(took).toBeLessThan(AT_LEAST(RESET));
             // mysql2 closes the statements it forgot at the reply, on a connection still open
             const app = node.app();
-            expect(app.slice(0, 6)).toEqual([...prepared, 'reset']);
-            expect(app.slice(6, 8).sort()).toEqual(['close 1', 'close 2']);
-            expect(app.slice(8)).toEqual(['quit']);
+            expect(app.slice(0, 7)).toEqual([...prepared, 'reset', CHARSET_READ]);
+            expect(app.slice(7, 9).sort()).toEqual(['close 1', 'close 2']);
+            expect(app.slice(9)).toEqual(['quit']);
             // the failed call is the only error line: end() logged no failed logout
             expect(logger.error.mock.calls.map(([message]: [string]) => message))
                 .toEqual([expect.stringContaining('Deadlock')]);
@@ -300,7 +316,7 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
 
         expect((await during)?.message).toBe('Pool is closed.');
         await until(() => node.app().filter(what => what === 'quit').length === 2);
-        expect(node.app().slice(from)).toEqual([FAIL, 'reset', 'quit', 'quit']);
+        expect(node.app().slice(from)).toEqual([FAIL, 'reset', CHARSET_READ, 'quit', 'quit']);
         expect(node.logins()).toBe(logins);
     });
 
@@ -326,7 +342,7 @@ describe('disconnect() while the reset of a release is out (#193)', () => {
         // the slower path: failed by end(), once the reset was answered
         expect(failedAt - started).toBeLessThan(AT_LEAST(SLOW));
         await until(() => node.app().includes('quit'));
-        expect(node.app()).toEqual([FAIL, 'reset', 'quit']);
+        expect(node.app()).toEqual([FAIL, 'reset', CHARSET_READ, 'quit']);
     });
 
     it('a call that waits gets no new connection when a connection in its reset is destroyed',

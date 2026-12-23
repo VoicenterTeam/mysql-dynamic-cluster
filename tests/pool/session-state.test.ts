@@ -72,6 +72,9 @@ const NOT_READY = 'UPDATE t SET c = 1';
 const DEADLOCK = 1213;
 // never answered, so its query timeout runs out
 const HANG = 'SELECT SLEEP(10)';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 
 // What a node does from the moment a test says so. Until then it answers everything
 type Mode =
@@ -170,6 +173,9 @@ const listen = async (connections = 1): Promise<INode> => {
                 return refuse(DEADLOCK, 'Deadlock found when trying to get lock');
             }
             if (sql === ROWS) return connection.writeTextResult([{ a: '1' }], [column('a')]);
+            if (sql === CHARSET_READ) {
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
+            }
             if (sql === FAIL) return refuse(DEADLOCK, 'Deadlock found when trying to get lock');
             if (sql === NOT_READY) return refuse(1047, 'WSREP has not yet prepared node');
             if (sql === HANG) return;
@@ -318,7 +324,7 @@ describe('a query on another database', () => {
 
         expect([error.errno, error.sent]).toEqual([1049, false]);
         // the server kept the database of the pool, so the next query sends no USE
-        expect(node.app()).toEqual(['USE `nope`', 'reset', CLEAN]);
+        expect(node.app()).toEqual(['USE `nope`', 'reset', CHARSET_READ, CLEAN]);
     });
 });
 
@@ -347,7 +353,7 @@ describe('a pool with no database', () => {
         const { error } = await call(cluster, CLEAN);
 
         expect(error).toBeUndefined();
-        expect(node.app()).toEqual([APP_USE, 'reset', CLEAN]);
+        expect(node.app()).toEqual([APP_USE, 'reset', CHARSET_READ, CLEAN]);
     });
 
     it('a query with none after a header that says the session changed: no USE', async () => {
@@ -431,7 +437,7 @@ describe('a query that leaves the session dirty', () => {
         await call(cluster, sql);
         const { result } = await call(cluster, CLEAN);
 
-        expect(node.app()).toEqual([sql, 'reset', CLEAN]);
+        expect(node.app()).toEqual([sql, 'reset', CHARSET_READ, CLEAN]);
         // the next caller is outside a transaction, with autocommit on
         expect(result.serverStatus).toBe(AUTOCOMMIT);
     });
@@ -448,7 +454,7 @@ describe('a query that leaves the session dirty', () => {
 
             expect(opened.serverStatus & IN_TRANSACTION).toBe(IN_TRANSACTION);
             expect(next.serverStatus & IN_TRANSACTION).toBe(0);
-            expect(node.app()).toEqual([BEGIN, 'reset', CLEAN]);
+            expect(node.app()).toEqual([BEGIN, 'reset', CHARSET_READ, CLEAN]);
         });
 
     it('the connection is not handed out again until the reset answered', async () => {
@@ -458,8 +464,9 @@ describe('a query that leaves the session dirty', () => {
         await call(cluster, BEGIN);
 
         expect(stats(cluster, 1)).toMatchObject({ used: 1, idle: 0 });
-        await until(() => stats(cluster, 1).idle === 1);
-        expect(node.app()).toEqual([BEGIN, 'reset']);
+        // mysql2 sends the read-back once the reset is answered
+        await until(() => stats(cluster, 1).idle === 1 && node.app().length === 3);
+        expect(node.app()).toEqual([BEGIN, 'reset', CHARSET_READ]);
     });
 });
 
@@ -563,7 +570,9 @@ describe('multiStatementQuery()', () => {
             await cluster.pools[0].multiStatementQuery([AUTOCOMMIT_OFF], {});
             const { result } = await call(cluster, CLEAN);
 
-            expect(node.app()).toEqual([BEGIN, AUTOCOMMIT_OFF, 'COMMIT', 'reset', CLEAN]);
+            expect(node.app()).toEqual([
+                BEGIN, AUTOCOMMIT_OFF, 'COMMIT', 'reset', CHARSET_READ, CLEAN
+            ]);
             expect(result.serverStatus).toBe(AUTOCOMMIT);
         });
 
@@ -580,7 +589,7 @@ describe('multiStatementQuery()', () => {
             expect(failed.errno).toBe(DEADLOCK);
             // an error reply carries no status flags: the session is dirty until a reset
             expect(node.app()).toEqual([
-                BEGIN, CLEAN, 'COMMIT', BEGIN, FAIL, 'ROLLBACK', 'reset', CLEAN
+                BEGIN, CLEAN, 'COMMIT', BEGIN, FAIL, 'ROLLBACK', 'reset', CHARSET_READ, CLEAN
             ]);
         });
 
@@ -604,7 +613,7 @@ describe('multiStatementQuery()', () => {
         await call(cluster, CLEAN);
 
         expect(failed.errno).toBe(DEADLOCK);
-        expect(node.app()).toEqual([BEGIN, 'reset', CLEAN]);
+        expect(node.app()).toEqual([BEGIN, 'reset', CHARSET_READ, CLEAN]);
     });
 
     it('an answer 1047 among its statements: the connection is dropped, with no reset',
@@ -636,7 +645,8 @@ describe('a connection the app had through getConnection()', () => {
         const { result } = await call(cluster, CLEAN);
         await call(cluster, CLEAN);
 
-        expect(node.app()).toEqual(['USE other_db', BEGIN, 'reset', 'USE `d`', CLEAN, CLEAN]);
+        expect(node.app()).toEqual(
+            ['USE other_db', BEGIN, 'reset', CHARSET_READ, 'USE `d`', CLEAN, CLEAN]);
         expect(result.serverStatus).toBe(AUTOCOMMIT);
     });
 

@@ -17,6 +17,9 @@ const COM_CHANGE_USER = 0x11;
 const COM_RESET_CONNECTION = 0x1f;
 const LONG = 600000;
 const APP_SQL = 'SELECT 1';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 // the idle timeout of the path in the rows that have one, and the pause of the app there
 const PATH_IDLE = 1500;
 const PAUSE = 3000;
@@ -119,9 +122,12 @@ const listen = async (): Promise<IServer> => {
             if (closing) connection.stream.end();
             closing = false;
         });
-        connection.on('query', () => {
+        connection.on('query', (sql: string) => {
             seen.order.push('query');
             connection.sequenceId = 1;
+            if (sql === CHARSET_READ) {
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
+            }
             connection.writeTextResult(STATUS, [column('Variable_name'), column('Value')]);
         });
         connection.on('quit', () => {

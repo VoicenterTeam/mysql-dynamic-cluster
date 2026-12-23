@@ -1,3 +1,4 @@
+import { KeyObject } from 'crypto';
 import { z } from 'zod';
 import { LOGLEVEL } from '../types/LoggerInterfaces';
 import { IParsedSettings } from '../types/SettingsInterfaces';
@@ -45,6 +46,60 @@ const checkCount = z.number().int().min(1);
 // wrong: shifted through query(), an Invalid Date through execute() and for a DATE. A leading
 // space stands for +, as a + in a connection URL becomes one
 const TIMEZONE = /^(?:local|Z|[ +-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+// A check that does not end the union around it, so its error keeps the path of the key
+const typed = <T>(test: (value: unknown) => boolean, expected: string) =>
+    z.custom<T>().refine(test, { error: 'Invalid input: expected ' + expected });
+const isText = (value: unknown) => typeof value === 'string' || Buffer.isBuffer(value);
+type Text = string | Buffer;
+// PEM text, or a list of it: strings or Buffers, as mysql2 types it
+const pem = typed<string | string[] | Buffer | Buffer[]>(
+    value => isText(value) || (Array.isArray(value) && (value.every(item => typeof item ===
+        'string') || value.every(item => Buffer.isBuffer(item)))),
+    'a string, a Buffer, or an array of strings or of Buffers'
+);
+const tlsText = typed<string>(value => typeof value === 'string', 'string');
+// The TLS options mysql2 reads, its SslOptions (lib/tls_secure_context.js and startTLS)
+const sslOptions = z.strictObject({
+    pfx: typed<Text | (Text | { buf: Text, passphrase?: string })[]>(
+        value => isText(value) || (Array.isArray(value) && value.every(item => isText(item) || (
+            typeof item === 'object' && item !== null && isText(item.buf)
+            && ['undefined', 'string'].includes(typeof item.passphrase)))),
+        'a string, a Buffer or an array of them or of { buf, passphrase }'
+    ),
+    key: pem,
+    passphrase: tlsText,
+    cert: pem,
+    ca: pem,
+    crl: pem,
+    ciphers: tlsText,
+    ecdhCurve: tlsText,
+    sigalgs: tlsText,
+    secureOptions: typed<number>(value => typeof value === 'number', 'number'),
+    rejectUnauthorized: typed<boolean>(value => typeof value === 'boolean', 'boolean'),
+    minVersion: tlsText,
+    maxVersion: tlsText,
+    verifyIdentity: typed<boolean>(value => typeof value === 'boolean', 'boolean')
+}).partial();
+// The ssl option of mysql2: TLS options, or the name of a profile of mysql2, which knows one.
+// A boolean is refused: mysql2 throws for it when it makes the pool
+const ssl = z.union([
+    z.string().refine(name => name === 'Amazon RDS', {
+        error: "Invalid ssl: the one profile mysql2 knows is 'Amazon RDS'"
+    }),
+    sslOptions
+], { error: "Invalid ssl: expected an object of TLS options or the name of a profile of mysql2" });
+const isKey = (value: unknown) => isText(value) || value instanceof KeyObject;
+type Key = Text | KeyObject;
+// The serverPublicKey option of mysql2, the RSA public key it encrypts the password with
+const serverPublicKey = z.custom<Key | { key: Key, padding?: number }>(
+    value => isKey(value) || (typeof value === 'object' && value !== null
+        && Object.keys(value).every(key => key === 'key' || key === 'padding')
+        && isKey((value as { key?: unknown }).key)
+        && ['undefined', 'number'].includes(typeof (value as { padding?: unknown }).padding)),
+    "Invalid serverPublicKey: expected the PEM text of the key as a string or a Buffer, a " +
+    "KeyObject, or { key, padding }"
+);
 
 // Any key may be left out. No defaults in the schema: it must never add the block, since a
 // node without one keeps the legacy check
@@ -100,7 +155,13 @@ const poolFields = {
     slowQueryTime: z.number(),
     redisFactor: z.number(),
     // mysql2 connection flags, passed to createPool as they are
-    flags: z.union([z.string(), z.array(z.string())])
+    flags: z.union([z.string(), z.array(z.string())]),
+    // mysql2's TLS options of every connection
+    ssl,
+    // the RSA public key of the server, for a login over a connection without TLS
+    serverPublicKey,
+    // whether mysql2 may ask the server for that key over a connection without TLS
+    allowPublicKeyRetrieval: z.boolean()
 };
 
 const defaultPoolSettings = z.strictObject({
@@ -139,6 +200,12 @@ const defaultPoolSettings = z.strictObject({
     redisFactor: poolFields.redisFactor.default(1),
     // no default: left out, the pool picks them from its server (src/pool/ServerFlags.ts)
     flags: poolFields.flags.optional(),
+    // no default: left out, no TLS and no key of the server
+    ssl: poolFields.ssl.optional(),
+    serverPublicKey: poolFields.serverPublicKey.optional(),
+    // true: a login works as on mysql2 3.24, which asked the server for its key. mysql2 3.26
+    // no longer does over a connection without TLS, unless this is true
+    allowPublicKeyRetrieval: poolFields.allowPublicKeyRetrieval.default(true),
     // The timezone of every connection and of the values query() writes into its text. Not a
     // pool field: query() writes the text once, before it picks a node, so it is one per
     // cluster. No default: left out, mysql2's 'local'

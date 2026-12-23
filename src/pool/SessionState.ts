@@ -533,7 +533,8 @@ export class SessionState {
                 // The session takes the defaults of the server, which on a default MySQL 8 are
                 // the utf8mb4 of the login. mysql2 keeps sending in the one session tracking
                 // last reported (its reset_connection.js), so the pool puts the number of the
-                // login back. The probe reads what the session has (#48)
+                // login back. The probe reads what the session has (#48). Since 3.26.2 mysql2
+                // reads the charset back after the reset too, and sets the number it read
                 const config = (connection as { config?: { charsetNumber?: number } }).config;
                 if (config && session.loginCharset !== undefined) {
                     config.charsetNumber = session.loginCharset;

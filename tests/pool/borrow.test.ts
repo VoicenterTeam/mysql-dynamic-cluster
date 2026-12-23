@@ -16,6 +16,9 @@ const AUTOCOMMIT = 2;
 const LONG = 600000;
 const APP_SQL = 'SELECT 1';
 const BEGIN = 'START TRANSACTION';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 // the defaults of probeIdle and probeTimeout
 const PROBE_IDLE = 1000;
 const PROBE_TIMEOUT = 1000;
@@ -60,12 +63,15 @@ const status = (connections: number) => [
     { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
 ];
 
-// The answer to a prepare of the protocol: a statement with no columns and no parameters,
-// in the shape writePacket() of mysql2's server class takes
-const prepareOk = (statementId: number) => {
-    // the header of 4 bytes, then 0, the id, and zeros for columns, parameters and warnings
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (statementId: number, sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(statementId, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -74,6 +80,11 @@ const prepareOk = (statementId: number) => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 interface IServer {
@@ -158,7 +169,8 @@ const listen = async (connections = 1): Promise<IServer> => {
         connection.on('stmt_prepare', (sql: string) => {
             note('prepare ' + sql);
             connection.sequenceId = 1;
-            connection.writePacket(prepareOk(++statements));
+            connection.writePacket(prepareOk(++statements, sql));
+            prepareEnd(connection, sql);
         });
         connection.on('stmt_execute', () => {
             note('execute');
@@ -167,6 +179,10 @@ const listen = async (connections = 1): Promise<IServer> => {
         });
         connection.on('query', (sql: string) => {
             note(sql);
+            if (sql === CHARSET_READ) {
+                connection.sequenceId = 1;
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
+            }
             if (modes.outOfOrder) return answerOutOfOrder();
             if (sql === BEGIN) return ok(connection, IN_TRANSACTION | AUTOCOMMIT);
             if (sql !== 'SHOW GLOBAL STATUS;') return ok(connection);
@@ -557,7 +573,8 @@ describe('resetAfterStatements', () => {
         for (let i = 0; i < 4; i++) expect(await ask(cluster)).toBe('answered');
         await pause(50);
 
-        expect(server.order()).toEqual([APP_SQL, APP_SQL, APP_SQL, 'reset', APP_SQL]);
+        expect(server.order())
+            .toEqual([APP_SQL, APP_SQL, APP_SQL, 'reset', CHARSET_READ, APP_SQL]);
         expect(server.logins()).toBe(1);
     });
 
@@ -617,7 +634,7 @@ describe('packets out of order', () => {
             servers[0].outOfOrder();
 
             const started = Date.now();
-            const failure = await cluster.execute(APP_SQL, [1], { timeout: TIMEOUT })
+            const failure = await cluster.execute(APP_SQL, [], { timeout: TIMEOUT })
                 .catch((e: any) => e);
             const took = Date.now() - started;
 
@@ -687,7 +704,7 @@ describe('getConnection()', () => {
             expect(await ask(cluster)).toBe('answered');
 
             // a lent connection is reset whether the app left anything on it or not
-            expect(server.order()).toEqual(['reset', 'USE `d`', APP_SQL]);
+            expect(server.order()).toEqual(['reset', CHARSET_READ, 'USE `d`', APP_SQL]);
         });
 
     it('an abort during the probe on the way out: rejected with the reason, the connection ' +
@@ -759,6 +776,6 @@ describe('getConnection()', () => {
         await pause(50);
 
         expect([server.order(), stats(cluster)])
-            .toEqual([['reset'], { used: 0, idle: 1, pending: 0 }]);
+            .toEqual([['reset', CHARSET_READ], { used: 0, idle: 1, pending: 0 }]);
     });
 });

@@ -52,6 +52,9 @@ const status = (connections: number) => [
 
 // the statement of the app
 const APP_SQL = 'UPDATE t SET a = 1';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 
 const DEADLOCK = { errno: 1213, message: 'Deadlock found when trying to get lock' };
 
@@ -145,6 +148,9 @@ const listen = async (connections: number): Promise<INode> => {
             if (sql.startsWith('USE ')) {
                 count('uses');
                 if (mode === 'ignores USE') return;
+            }
+            if (sql === CHARSET_READ) {
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
             }
             if (sql !== APP_SQL) return connection.writeOk({ serverStatus: AUTOCOMMIT });
             count('statements');

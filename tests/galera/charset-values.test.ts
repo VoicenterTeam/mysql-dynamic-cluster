@@ -5,19 +5,27 @@ import { describeRig, logger, readEnv } from './support';
 // query() with values written into the text on a session that reads its text in a multi-byte
 // charset (#48). Skipped unless MDC_TEST_GALERA is set. With the session tracking of
 // character_set_client on, as MySQL 8 has it by default, mysql2 learns a SET NAMES and sends
-// its text in that charset: the values are written as always. Off, mysql2 goes on sending in
-// the charset of its login, and query() refuses values in the text: execute() sends them.
-// A query() with values runs before the SET NAMES, so the pool read the session before it
+// its text in that charset: the values are written as always. Off, mysql2 3.26.2 and later
+// still learn a SET NAMES they see, by reading the charset back. A change mysql2 does not see
+// leaves it sending in the charset of its login, and query() refuses values in the text:
+// execute() sends them. A query() with values runs first, so the pool read the session before
 const LONG = 600000;
 const VALUES = ['a࠿\'', "it's"];
 const NUMBERED = VALUES.map((value, index): [string, string] => [`value ${index + 1}`, value]);
-const SESSIONS: [string, string | undefined][] = [
-    ['tracked by the session', undefined],
-    ['not tracked by the session', "SET SESSION session_track_system_variables = ''"]
+const UNTRACK = "SET SESSION session_track_system_variables = ''";
+// [the session, the statement that turns its tracking off, the statements that set gbk,
+// whether query() refuses values in the text after them]
+const SESSIONS: [string, string | undefined, string[], boolean][] = [
+    ['tracked by the session', undefined, ['SET NAMES gbk'], false],
+    ['not tracked, set by a SET NAMES mysql2 sees', UNTRACK, ['SET NAMES gbk'], false],
+    // EXECUTE of a prepared SET NAMES: mysql2 does not see it. Not a procedure, whose end may
+    // put back the charset of its creation. The row on gbk below says whether the SET held
+    ['not tracked, set by a SET NAMES mysql2 does not see', UNTRACK,
+        ["PREPARE set_gbk FROM 'SET NAMES gbk'", 'EXECUTE set_gbk'], true]
 ];
 
 describeRig('values in the text under SET NAMES gbk', () => {
-    describe.each(SESSIONS)('the charset %s', (name, untrack) => {
+    describe.each(SESSIONS)('the charset %s', (name, untrack, setGbk, refuses) => {
         let cluster: any;
 
         // one node and one connection, so every call runs in the session the SET changed
@@ -40,7 +48,7 @@ describeRig('values in the text under SET NAMES gbk', () => {
             await cluster.ready;
             if (untrack) await cluster.query(untrack);
             await cluster.query('SELECT ? AS v', ['before']);
-            await cluster.query('SET NAMES gbk');
+            for (const statement of setGbk) await cluster.query(statement);
         });
 
         afterAll(async () => {
@@ -60,7 +68,7 @@ describeRig('values in the text under SET NAMES gbk', () => {
             expect(Object.keys(rows[0])).toEqual(['v']);
         });
 
-        if (untrack) {
+        if (refuses) {
             it.each(NUMBERED)('query() refuses %s, and sends nothing', async (_n, value) => {
                 const error = await cluster.query('SELECT ? AS v', [value])
                     .catch((e: any) => e);

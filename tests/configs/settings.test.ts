@@ -33,7 +33,9 @@ const defaultsOf322 = {
         maxPreparedStatements: 100,
         // not in 3.2.2: added in 4.0.0, which probes an idle connection before it lends it
         // and resets a connection after this many statements
-        probeIdle: 1000, probeTimeout: 1000, resetAfterStatements: 1000
+        probeIdle: 1000, probeTimeout: 1000, resetAfterStatements: 1000,
+        // not in 3.2.2: mysql2 3.26 asks for the key of the server only with it, as 3.2.2 did
+        allowPublicKeyRetrieval: true
     },
     serviceMetrics: { database: 'swagger_realtime', table: 'Service' },
     clusterHashing: { nextCheckTime: 5000, dbName: 'mysql_dynamic_cluster' },

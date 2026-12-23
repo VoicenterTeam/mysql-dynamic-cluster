@@ -1,5 +1,5 @@
 import mysql from 'mysql2/promise';
-import { format } from 'sql-escaper';
+import { escape, format } from 'sql-escaper';
 import { createPoolCluster } from '../../index';
 import { cleanUp, describeRig, logger, readEnv } from './support';
 
@@ -7,7 +7,8 @@ import { cleanUp, describeRig, logger, readEnv } from './support';
 // Skipped unless MDC_TEST_GALERA is set. A server that reads /*+ */ or /*!NNNNN */ as a plain
 // comment ends it at a */ inside the quotes of a value, and a skipped /*!NNNNN */ nests a /* in
 // it, of a value or of the app: the rest of the value runs as SQL. A value can write the version
-// of /*! too. The raw text is the one query() would send, written by sql-escaper's format()
+// of /*! too. The raw text is the one query() would have sent, as sql-escaper's format()
+// wrote it before 1.8: since 1.10 format() refuses these texts, see spliced()
 
 // the statement with a ? for each value, and values that add a column named injected
 const CASES: [string, string, (string | number)[]][] = [
@@ -29,6 +30,14 @@ const CASES: [string, string, (string | number)[]][] = [
         "SELECT 'x' /*!99999 '/*' */ AS a, 'y */' AS b, ? AS c", [' , 2 AS injected -- ']]
 ];
 
+// The text format() wrote before 1.8: each value through escape(), in place of its ?. The
+// statements have a ? for each value and no other. format() now refuses them itself, so it
+// cannot show what the server does with such a text, which is why query() refuses it
+const spliced = (sql: string, values: (string | number)[]) => {
+    let k = 0;
+    return sql.replace(/\?/g, () => escape(values[k++]));
+};
+
 // the same statement with :v0, :v1 ... and an object of the values
 const named = (sql: string, values: (string | number)[]) => {
     let k = 0;
@@ -49,7 +58,9 @@ describeRig('a value holding /* or */ with /*+ */ or /*!NNNNN */ on MySQL 8.0.42
             ...node,
             user: env.MDC_GALERA_USER,
             password: env.MDC_GALERA_PASSWORD,
-            database: env.MDC_GALERA_DATABASE
+            database: env.MDC_GALERA_DATABASE,
+            // no TLS on the rig, see rootTo()
+            allowPublicKeyRetrieval: true
         });
         cluster = createPoolCluster({
             clusterName: 'commentvalues',
@@ -72,9 +83,13 @@ describeRig('a value holding /* or */ with /*+ */ or /*!NNNNN */ on MySQL 8.0.42
     ));
 
     it.each(CASES)('%s: the raw text returns the injected column', async (_where, sql, values) => {
-        const [, fields] = await raw.query(format(sql, values));
+        const [, fields] = await raw.query(spliced(sql, values));
 
         expect(fields.map(field => field.name)).toContain('injected');
+    });
+
+    it.each(CASES)('%s: format() of sql-escaper refuses the text', (_where, sql, values) => {
+        expect(() => format(sql, values)).toThrow(TypeError);
     });
 
     it.each(CASES)('%s: query() refuses the values with a ?', async (_where, sql, values) => {

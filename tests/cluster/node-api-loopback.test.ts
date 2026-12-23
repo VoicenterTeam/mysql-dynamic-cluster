@@ -7,6 +7,9 @@ import { createPoolCluster } from '../../index';
 // loopback interface. It shows that the lists of mysql2 the node API reads are the ones a real
 // pool keeps, which the mocked tests cannot
 const COM_RESET_CONNECTION = 0x1f;
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 
 // loopback only: a hang here is a bug, not a slow network
 jest.setTimeout(20000);
@@ -37,7 +40,8 @@ const STATUS = [
     { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
 ];
 
-// Answers the login and every query, and counts the logins and the resets
+// Answers the login and every query, and counts the logins and the resets. A query gets the
+// status rows, the read-back of the charset its row
 const listen = (): Promise<{ port: number, logins: () => number, resets: () => number }> => {
     const server: any = (mysql as any).createServer();
     const connections: any[] = [];
@@ -67,8 +71,11 @@ const listen = (): Promise<{ port: number, logins: () => number, resets: () => n
                 connection.writeOk({ serverStatus: 2 });
             }
         });
-        connection.on('query', () => {
+        connection.on('query', (sql: string) => {
             connection.sequenceId = 1;
+            if (sql === CHARSET_READ) {
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
+            }
             connection.writeTextResult(STATUS, [column('Variable_name'), column('Value')]);
         });
         connection.on('quit', () => connection.close());

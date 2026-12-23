@@ -22,14 +22,17 @@ export const logger = () => ({
 });
 
 // A connection of root to node n, apart from the cluster under test: to create tables and
-// routines, to isolate a node, to count rows and to be the other session of a scenario
+// routines, to isolate a node, to count rows and to be the other session of a scenario. The
+// rig has no TLS: since 3.26 mysql2 asks for the key of caching_sha2_password only with
+// allowPublicKeyRetrieval
 export const rootTo = (env: Record<string, string>, n: number): Promise<mysql.Connection> =>
     mysql.createConnection({
         host: env.MDC_GALERA_HOST,
         port: Number(env['MDC_GALERA_PORT' + n]),
         user: 'root',
         password: env.MDC_GALERA_ROOT_PASSWORD,
-        database: env.MDC_GALERA_DATABASE
+        database: env.MDC_GALERA_DATABASE,
+        allowPublicKeyRetrieval: true
     });
 
 // Poll until `done` says yes, every 20 ms, for `ms` at most

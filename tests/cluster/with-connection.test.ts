@@ -15,6 +15,7 @@ import Metrics from '../../src/metrics/Metrics';
 // the charset of each session too, which a SET NAMES changes with no word in the header, as
 // from a server that does not track it, and answers the SELECT of the pool that reads the
 // session with one row
+const COM_QUERY = 0x03;
 const COM_CHANGE_USER = 0x11;
 const COM_STMT_CLOSE = 0x19;
 const COM_RESET_CONNECTION = 0x1f;
@@ -54,11 +55,15 @@ const status = (connections: number) => [
     { Variable_name: 'Connections', Value: String(connections) },
     { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
 ];
-// The reply to a prepare: the id of the statement, no columns and no parameters. mysql2 sends
-// the values it was given, whatever count of parameters the reply says
-const prepareOk = (statementId: number) => {
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (statementId: number, sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(statementId, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -67,6 +72,11 @@ const prepareOk = (statementId: number) => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 // The statements of the app. CALL sets @n1 of the session to 'out of <connection>', a
@@ -85,8 +95,14 @@ const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_cl
     'charset, @@SESSION.autocommit AS autocommit, @@SESSION.session_track_system_variables ' +
     'AS tracked';
 const NAMES_GBK = 'SET NAMES gbk';
-// a batch of MULTI_STATEMENTS that sets the charset, then fails
-const NAMES_THEN_FAIL = NAMES_GBK + '; SELECT nope';
+// sets the charset of the session to gbk on the node, in a way mysql2 does not see, as a
+// procedure that runs SET NAMES does. Its OK header tells no change of the session
+const CALL_GBK = 'CALL set_names_gbk()';
+// a batch of MULTI_STATEMENTS that sets the charset that way, then fails
+const CALL_GBK_THEN_FAIL = CALL_GBK + '; SELECT nope';
+// what mysql2 sends after a reset or a SET NAMES to read the charset of the session back. The
+// node answers with the charset the session holds
+const CHARSET_READ = 'SELECT @@character_set_client';
 
 type Reply = { errno: number, sqlState: string, message: string };
 const NOT_READY: Reply = {
@@ -125,7 +141,9 @@ interface INode {
     // the pooled connections that closed
     closed: () => number,
     // the status queries of the health check
-    checks: () => number
+    checks: () => number,
+    // the bytes of every text query the node got, in order, as mysql2 sent them
+    raw: () => Buffer[]
 }
 
 // `serverMode`: the sql_mode of the server has NO_BACKSLASH_ESCAPES, so every session starts
@@ -138,6 +156,7 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
     const checks = new Set<number>();
     const behaviors = new Map<string, Behavior>();
     const seen = { logins: 0, closed: 0, checks: 0 };
+    const raw: Buffer[] = [];
     let refuse = false;
     let listening = true;
     const stop = () => {
@@ -197,6 +216,10 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
             }
         });
         connection.on('packet', (packet: any, known: boolean, code: number) => {
+            // after the header of 4 bytes and the command
+            if (code === COM_QUERY) {
+                raw.push(Buffer.from(packet.buffer.slice(packet.start + 5, packet.end)));
+            }
             if (known) return;
             // the check connection changes the user before its status query
             if (code === COM_CHANGE_USER) {
@@ -256,9 +279,13 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
             note(id, sql);
             // also at the start of a batch whose reply a test makes an error
             if (sql.startsWith(NBE_ON)) session.noBackslashEscapes = true;
-            if (sql.startsWith(NAMES_GBK)) session.charset = 'gbk';
+            if (sql.startsWith(NAMES_GBK) || sql.startsWith(CALL_GBK)) session.charset = 'gbk';
             if (behave(sql)) return;
             if (sql === PROBE) return probeRow();
+            if (sql === CHARSET_READ) {
+                connection.sequenceId = 1;
+                return connection.writeTextResult([{ c: session.charset }], [column('c')]);
+            }
             if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
             if (sql === CALL) session.vars.n1 = 'out of ' + id;
             if (sql === READ) {
@@ -278,7 +305,8 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
             const statementId = statements.size + 1;
             statements.set(statementId, sql);
             connection.sequenceId = 1;
-            connection.writePacket(prepareOk(statementId));
+            connection.writePacket(prepareOk(statementId, sql));
+            prepareEnd(connection, sql);
         });
         connection.on('stmt_execute', (statementId: number, ...rest: unknown[]) => {
             // the values, as mysql2's server class reads them from the packet
@@ -307,7 +335,8 @@ const listen = async (connections: number, serverMode = false): Promise<INode> =
         // every connection, less the check connection
         logins: () => seen.logins - checks.size,
         closed: () => seen.closed,
-        checks: () => seen.checks
+        checks: () => seen.checks,
+        raw: () => raw
     };
 };
 
@@ -352,9 +381,14 @@ const until = async (done: () => boolean) => {
         await new Promise(resolve => setTimeout(resolve, 5));
     }
 };
-// The connection is back in the pool of node `nodeId`, after its reset when it had one
+// The connection is back in the pool of node `nodeId`, after its reset when it had one, and
+// after the read-back of the charset mysql2 sends once a reset is answered: no command of
+// mysql2 is out on it then
 const backIdle = async (cluster: any, nodeId = 1) => {
-    await until(() => stats(cluster, nodeId).idle === 1);
+    const pool = cluster.pools.find((each: any) => each.id === nodeId);
+    const quiet = () => pool._pool._allConnections.toArray()
+        .every((connection: any) => !connection._command);
+    await until(() => stats(cluster, nodeId).idle === 1 && quiet());
     expect(stats(cluster, nodeId)).toMatchObject({ used: 0, idle: 1, pending: 0 });
 };
 const listeners = (signal: AbortSignal) => getEventListeners(signal, 'abort').length;
@@ -402,7 +436,7 @@ describe('one connection for every statement of fn', () => {
         const rows = await cluster.query(READ, undefined, { redis: false });
 
         expect(rows).toEqual([{ n1: 'NULL' }]);
-        expect(n1.app()).toEqual([CALL, READ, 'reset', READ]);
+        expect(n1.app()).toEqual([CALL, READ, 'reset', CHARSET_READ, READ]);
         expect(n1.logins()).toBe(1);
     });
 
@@ -451,13 +485,13 @@ describe('execute binds its values', () => {
         const { cluster, n1 } = await twoNodes();
 
         const value = await cluster.withConnection(async (conn: any) => {
-            await conn.execute(BOUND_CALL, ['a', 'b']);
+            await conn.execute(BOUND_CALL, ['a']);
             return (await conn.query(READ))[0].n1;
         });
 
-        expect(value).toBe('["a","b"]');
+        expect(value).toBe('["a"]');
         expect(n1.app().slice(0, 4))
-            .toEqual(['prepare ' + BOUND_CALL, 'execute ["a","b"]', READ]);
+            .toEqual(['prepare ' + BOUND_CALL, 'execute ["a"]', READ]);
     });
 
     it('values execute() refuses: sent false, nodeId, nothing sent, no other node',
@@ -529,7 +563,7 @@ describe('execute binds its values', () => {
             expect([error.sent, error.nodeId]).toEqual([false, 1]);
             expect(n2.logins()).toBe(0);
             await backIdle(cluster);
-            expect(n1.app()).toEqual([CALL, 'reset']);
+            expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
         });
 
     it('a refused value after a statement that was sent: the same, and the release resets',
@@ -545,7 +579,7 @@ describe('execute binds its values', () => {
             expect([error.sent, error.nodeId]).toEqual([false, 1]);
             expect(n2.logins()).toBe(0);
             await backIdle(cluster);
-            expect(n1.app()).toEqual([CALL, 'reset']);
+            expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
         });
 });
 
@@ -632,7 +666,7 @@ describe('the values of conn.query, written as query() writes them', () => {
         expect(refused.message).toMatch(/still out/);
         await backIdle(cluster);
         // the node never got it
-        expect(n1.app()).toEqual([NBE_ON, 'reset']);
+        expect(n1.app()).toEqual([NBE_ON, 'reset', CHARSET_READ]);
     });
 
     it('NO_BACKSLASH_ESCAPES set by fn: values in the text are refused, execute and a text ' +
@@ -671,7 +705,7 @@ describe('the values of conn.query, written as query() writes them', () => {
         expect([refused.code, refused.sent, refused.nodeId])
             .toEqual(['MDC_UNSAFE_SQL_MODE', false, 1]);
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, NBE_THEN_FAIL, PROBE, 'reset']);
+        expect(n1.app()).toEqual([CALL, NBE_THEN_FAIL, PROBE, 'reset', CHARSET_READ]);
     });
 });
 
@@ -691,11 +725,11 @@ describe('the sql_mode of the server', () => {
 });
 
 describe('the charset of the session (#48)', () => {
-    it('a session that reads gbk while mysql2 sends utf8mb4: values in the text are refused, ' +
-        'execute still runs, no other node', async () => {
+    it('a session a procedure set to gbk while mysql2 sends utf8mb4: values in the text are ' +
+        'refused, execute still runs, no other node', async () => {
         const { cluster, n1, n2 } = await twoNodes();
         const fn = jest.fn(async (conn: any) => {
-            await conn.query(NAMES_GBK);
+            await conn.query(CALL_GBK);
             return [
                 await conn.query('SELECT ?', ["a'b"]).catch((e: any) => e),
                 await conn.execute(BOUND_CALL, ['b'])
@@ -709,7 +743,7 @@ describe('the charset of the session (#48)', () => {
         expect(bound.affectedRows).toBe(1);
         expect(fn).toHaveBeenCalledTimes(1);
         expect(n1.app().slice(0, 4))
-            .toEqual([NAMES_GBK, PROBE, 'prepare ' + BOUND_CALL, 'execute ["b"]']);
+            .toEqual([CALL_GBK, PROBE, 'prepare ' + BOUND_CALL, 'execute ["b"]']);
         expect(n2.app()).toEqual([]);
     });
 
@@ -717,11 +751,11 @@ describe('the charset of the session (#48)', () => {
         'the text', async () => {
         const { cluster, n1 } = await twoNodes();
         // mysql2 passes on only the error: the header of the SET before it is never read
-        n1.on(NAMES_THEN_FAIL, { replies: SIGNALLED });
+        n1.on(CALL_GBK_THEN_FAIL, { replies: SIGNALLED });
 
         const refused = await cluster.withConnection(async (conn: any) => {
             await conn.query('INSERT INTO t VALUES (?)', ['v']);
-            await conn.query(NAMES_THEN_FAIL).catch(() => undefined);
+            await conn.query(CALL_GBK_THEN_FAIL).catch(() => undefined);
             return conn.query('SELECT ?', ["a'b"]).catch((e: any) => e);
         });
 
@@ -729,9 +763,25 @@ describe('the charset of the session (#48)', () => {
             .toEqual(['MDC_UNSAFE_CHARSET', false, 1]);
         await backIdle(cluster);
         expect(n1.app()).toEqual([
-            PROBE, "INSERT INTO t VALUES ('v')", NAMES_THEN_FAIL, PROBE, 'reset'
+            PROBE, "INSERT INTO t VALUES ('v')", CALL_GBK_THEN_FAIL, PROBE, 'reset', CHARSET_READ
         ]);
     });
+
+    // Since mysql2 3.26.2 it reads the charset back after a SET NAMES and sends in what it read
+    it('after a SET NAMES gbk of fn mysql2 reads the charset back and the values go in gbk',
+        async () => {
+            const { cluster, n1 } = await twoNodes();
+
+            await cluster.withConnection(async (conn: any) => {
+                await conn.query(NAMES_GBK);
+                await conn.query('SELECT ?', ['\u4e2d']);
+            });
+
+            const sent = Buffer.concat([Buffer.from("SELECT '"), Buffer.from([0xd6, 0xd0]),
+                Buffer.from("'")]).toString('latin1');
+            expect(n1.raw().slice(-4).map(bytes => bytes.toString('latin1')))
+                .toEqual([NAMES_GBK, CHARSET_READ, PROBE, sent]);
+        });
 });
 
 describe('the round trips of a call (#202)', () => {
@@ -752,8 +802,10 @@ describe('the round trips of a call (#202)', () => {
         await backIdle(cluster);
 
         // The reset dropped the prepared CALL, so the next call prepares it again. mysql2
-        // closes its statement as the reset clears its cache: a command with no reply
-        const one = ['prepare ' + BOUND_CALL, 'execute ["a"]', READ, 'reset'];
+        // closes its statement as the reset clears its cache: a command with no reply, sent
+        // after the read-back of the charset
+        await until(() => n1.app().includes('close 2'));
+        const one = ['prepare ' + BOUND_CALL, 'execute ["a"]', READ, 'reset', CHARSET_READ];
         expect(n1.app()).toEqual([...one, 'close 1', ...one, 'close 2']);
         expect(n1.logins()).toBe(1);
     });
@@ -766,7 +818,8 @@ describe('the round trips of a call (#202)', () => {
         await backIdle(cluster);
         expect(await cluster.withConnection(callAndRead)).toBe('out of 2');
 
-        expect(n1.app()).toEqual(['USE `other`', 'reset', 'USE `d`', CALL, READ]);
+        expect(n1.app())
+            .toEqual(['USE `other`', 'reset', CHARSET_READ, 'USE `d`', CALL, READ]);
     });
 
     it('values in the text first: the probe before it, and what fn sends meanwhile waits behind ' +
@@ -988,7 +1041,7 @@ describe('the round trips of a call (#202)', () => {
         expect(later.status).toBe('fulfilled');
         expect(n2.logins()).toBe(0);
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, 'reset']);
+        expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
     });
 
     it('an abort while that probe is out: the query and the statements behind it reject with ' +
@@ -1081,7 +1134,7 @@ describe('the node loop', () => {
         expect(n2.app()).toContain(CALL);
         // the error reply left the connection dirty: reset at its release, fn sent nothing
         await backIdle(cluster);
-        expect(n1.app()).toEqual(['USE `other`', 'reset']);
+        expect(n1.app()).toEqual(['USE `other`', 'reset', CHARSET_READ]);
     });
 
     it('a refused login: no other node, fn never runs, sent false', async () => {
@@ -1214,7 +1267,7 @@ describe('the node loop', () => {
         expect(error).toBe(own);
         expect(n2.logins()).toBe(0);
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, 'reset']);
+        expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
     });
 
     it('an error fn throws before any statement, also synchronously: no other node',
@@ -1310,7 +1363,7 @@ describe('an error of a statement', () => {
         expect(error.nodeErrors).toEqual([]);
         expect(n2.logins()).toBe(0);
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, READ, 'reset']);
+        expect(n1.app()).toEqual([CALL, READ, 'reset', CHARSET_READ]);
         expect(n1.closed()).toBe(closed);
     });
 
@@ -1447,7 +1500,7 @@ describe('when fn settles', () => {
         expect([late.code, late.sent, late.nodeId]).toEqual(['MDC_CONNECTION_CLOSED', false, 1]);
         expect(lateBound.code).toBe('MDC_CONNECTION_CLOSED');
         await backIdle(cluster);
-        expect(n1.app()).toEqual([CALL, 'reset']);
+        expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
     });
 
     it('a statement still out: the connection is destroyed, one warn line, the statement ' +

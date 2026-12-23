@@ -20,6 +20,9 @@ const COM_CHANGE_USER = 0x11;
 const COM_RESET_CONNECTION = 0x1f;
 const LONG = 600000;
 const APP_SQL = 'SELECT 1';
+// what mysql2 sends after a reset to read the charset of the session back. A server
+// answers with the one of the session, here the utf8mb4 of the login
+const CHARSET_READ = 'SELECT @@character_set_client';
 // the default probeIdle: a pooled connection idle longer than this answers a ping before a
 // statement goes to it
 const PROBE_IDLE = 1000;
@@ -125,6 +128,10 @@ const listen = async (mode: Mode): Promise<IServer> => {
         });
         connection.on('query', (sql: string) => {
             if (mode === 'says nothing') return;
+            if (sql === CHARSET_READ) {
+                connection.sequenceId = 1;
+                return connection.writeTextResult([{ c: 'utf8mb4' }], [column('c')]);
+            }
             const isCheck = sql !== APP_SQL;
             if (isCheck) seen.checks++;
             if (!isCheck && mode === 'hangs up') return connection.stream.destroy();
@@ -452,14 +459,19 @@ const behindProxies = async (block: object = BLOCK, pool: object = {}) => {
     return { cluster, proxies, failedChecks, downs };
 };
 // open `count` connections in every pool and hand them back, so they sit idle in the pool.
-// release() resets each one first, so the wait is for that reset to end
+// release() resets each one first, so the wait is for that reset to end, and for the read-back
+// of the charset mysql2 sends once a reset is answered: no command of mysql2 is out then
 const idle = async (cluster: any, count: number) => {
+    const lent: any[] = [];
     for (const pool of cluster.pools) {
         const held = await Promise.all(Array.from({ length: count }, () => pool.getConnection()));
         held.forEach((connection: any) => connection.release());
+        lent.push(...held);
     }
     const idles = () => cluster.getPoolStats().map((stats: any) => stats.idle);
-    await until(() => idles().every((n: number) => n === count), 'the resets at release', idles);
+    const quiet = () => lent.every(connection => !connection._command);
+    await until(() => idles().every((n: number) => n === count) && quiet(),
+        'the resets at release', idles);
 };
 // the waits the check timer of one node was started with
 const waitsOf = (cluster: any, index: number): number[] => {

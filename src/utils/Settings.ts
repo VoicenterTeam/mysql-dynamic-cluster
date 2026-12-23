@@ -72,6 +72,8 @@ export class Settings {
             timerCheckRange: { ...defaults.timerCheckRange, ...own.timerCheckRange }
         };
         if (Array.isArray(mixed.flags)) mixed.flags = [...mixed.flags];
+        // mysql2 writes rejectUnauthorized into it. The keys in it are passed as they are
+        if (typeof mixed.ssl === 'object') mixed.ssl = { ...mixed.ssl };
         // A block on either side gives the host one. Its keys are mixed one by one, and
         // every key left out on both sides gets its default
         if (mixed.healthCheck) {

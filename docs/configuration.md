@@ -52,6 +52,9 @@ Base configuration applied to every host in `hosts`.
 | `redisFactor` | `number` | `1` |
 | `flags` | `string` or `string[]` | not set: picked per node, see [below](#flags) |
 | `timezone` | `'local'`, `'Z'`, `'+HH:MM'` or `'-HH:MM'`. One per cluster: a host may not set one. See [below](#timezone) | not set: mysql2's `'local'` |
+| `ssl` | object of TLS options, or `'Amazon RDS'`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | not set: no TLS |
+| `serverPublicKey` | PEM text as a `string` or `Buffer`, a `KeyObject`, or `{ key, padding }`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | not set |
+| `allowPublicKeyRetrieval` | `boolean`. See [below](#ssl-serverpublickey-and-allowpublickeyretrieval) | `true` |
 
 Default `validators`:
 
@@ -134,6 +137,48 @@ defaultPoolSettings: {
 - One per cluster, in `defaultPoolSettings` only. `query()` writes its text once, before it picks a node, and a retry sends that text to the next node, so every node must read it the same way. A host that sets one fails `createPoolCluster` with "timezone is one per cluster: set it in defaultPoolSettings". `timezone: undefined` on a host sets none, and the host keeps the one of the cluster.
 - With [Redis](#redis), the rows of a query are cached with each Date as this timezone read it, so the key of a cluster with a timezone holds it as well. A cluster in another timezone, or the same app before it set one, has its own keys and does not get those rows. Without one, there is no timezone in the key. The key holds the setting as written: two processes with `'local'` in different `TZ` still share their entries, as two without the setting do, and `'Z'` and `'+00:00'` have keys of their own. See [subsystems/redis-cache.md](subsystems/redis-cache.md#key-derivation).
 - It is mysql2's option, on the client. It does not set the `time_zone` of the session on the server: `NOW()`, and the conversion the server does for a `TIMESTAMP` column, keep the server's own. So with `'Z'`, a `TIMESTAMP` reads back as the right instant only when the session `time_zone` of the server is UTC too. A `DATETIME` has no such conversion.
+
+### `ssl`, `serverPublicKey` and `allowPublicKeyRetrieval`
+
+How mysql2 logs in. Each one goes to mysql2 as it is, for every connection the package
+opens: the pools, the login that reads the server version, the check connection and
+the connection of a `KILL QUERY` of `killOnAbort`. A host may set its own, which replaces the
+default one.
+
+MySQL 8 logs a user of `caching_sha2_password` in with the password itself when the server
+has no cached entry for that user, such as after a restart. Over a connection without TLS,
+mysql2 encrypts the password with the RSA public key of the server. Up to 3.25, mysql2 asked
+the server for that key. Since 3.26 it does so only with `allowPublicKeyRetrieval: true`,
+and refuses the login otherwise with `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`.
+
+- `allowPublicKeyRetrieval` is `true` by default, so logins work as they did with mysql2
+  3.24. The risk: mysql2 cannot check the key it gets. Anyone on the network path between
+  the app and the server can send their own key and read the password.
+- To turn it off, set `allowPublicKeyRetrieval: false` and give mysql2 another way: `ssl`,
+  or `serverPublicKey`. Without either, a login that needs the key fails.
+- `ssl` turns TLS on. mysql2 then sends the password inside TLS and needs no key. It takes
+  an object with the TLS options mysql2 reads: `ca`, `cert`, `key`, `pfx`, `passphrase`,
+  `crl`, `ciphers`, `ecdhCurve`, `sigalgs`, `secureOptions`, `minVersion`, `maxVersion`,
+  `rejectUnauthorized` and `verifyIdentity`. `ssl: {}` turns TLS on with the CAs of Node.
+  mysql2 checks the certificate unless `rejectUnauthorized` is `false`. The string
+  `'Amazon RDS'` is the one profile mysql2 knows. `ssl: true` is refused: mysql2 throws for it.
+- `serverPublicKey` is the RSA public key of the server, which mysql2 then uses without
+  asking. Read it from the server once, over a path you trust, for example the file
+  `public_key.pem` in its data directory, or `SHOW STATUS LIKE
+  'Caching_sha2_password_rsa_public_key'`.
+- A user of `mysql_native_password`, a server with a cached entry, and a login over TLS
+  never need the key.
+
+```js
+defaultPoolSettings: {
+    allowPublicKeyRetrieval: false,
+    ssl: { ca: fs.readFileSync('/etc/mysql/ca.pem') }
+}
+```
+
+The schema checks the types mysql2 takes. A wrong one fails `createPoolCluster` with its
+path, such as `defaultPoolSettings.ssl.ca`. An unknown key in `ssl` is refused, as in every
+other block. A list in `ca`, `cert`, `key` or `crl` holds strings or Buffers, not both.
 
 ### `healthCheck`
 

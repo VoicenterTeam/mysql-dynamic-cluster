@@ -187,7 +187,8 @@ A failed query leaves its connection dirty, and its release resets it
 after the caller has the answer, see
 [the session of a connection](#the-session-of-a-connection). When the
 reset is answered, mysql2 forgets the prepared statements of the
-connection and closes each one. A close has no callback. On a connection
+connection and closes each one, after it read the charset back (see
+Release below). A close has no callback. On a connection
 that `end()` closed already, mysql2 makes each close an `'error'` event,
 and it gives a connection of its pool one listener for a single `'error'`
 only. Before 4.3.1-rc.2 a `disconnect()` between the release and the
@@ -503,7 +504,13 @@ every other command of the pool. `query()` and
 - **Release.** A clean connection goes back to the pool with no command. A
   dirty one gets `connection.reset()` (`COM_RESET_CONNECTION`) first and
   goes back clean, so the next caller never gets a transaction or session
-  variables the last one left. A reset that fails or does not answer
+  variables the last one left. Since mysql2 3.26.2, mysql2 sends
+  `SELECT @@character_set_client` once the reset is answered, to read back
+  the charset of the session, and it does the same after a statement that
+  may change the charset, such as `SET NAMES`. That is one more round
+  trip per reset, which `Com_select` of the server counts. The pool does
+  not wait for it: the next command on the connection waits behind it in
+  mysql2. A reset that fails or does not answer
   within `resetTimeout` (1000 ms by default) destroys the connection with
   its socket (`drop()` of [ServerFlags.ts](../../src/pool/ServerFlags.ts)),
   logged at `warn`. mysql2 has no time limit for a reset, and a Galera
@@ -601,9 +608,13 @@ every other command of the pool. `query()` and
   - A reset gives the session the defaults of the server, utf8mb4 on a
     default MySQL 8, which is the charset mysql2 logs in with. mysql2
     keeps sending in the one session tracking last reported, so the reset
-    puts the charset number of the login back on the connection. On a
-    server whose default charset is one of the five, a connection refuses
-    values in the text after its first reset.
+    puts the charset number of the login back on the connection. Since
+    mysql2 3.26.2, mysql2 then reads the charset back itself and sends in
+    what it read, as it does after a `SET NAMES`. So on a server whose
+    default charset is one of the five, a connection no longer refuses
+    values in the text after its first reset, as it did before. A change
+    mysql2 does not see, such as a `SET NAMES` run through `EXECUTE` of a
+    prepared statement, is still refused with `MDC_UNSAFE_CHARSET`.
   - Tracking counts only when mysql2 asked for it at the login and the
     server offers it, as the capability flags of the connection say. With
     `flags` that turn `SESSION_TRACK` off, every reply makes the charset

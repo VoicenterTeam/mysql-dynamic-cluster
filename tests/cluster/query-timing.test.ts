@@ -48,12 +48,15 @@ const status = (connections: number) => [
     { Variable_name: 'Connections', Value: String(connections) },
     { Variable_name: 'wsrep_local_recv_queue_avg', Value: '0' }
 ];
-// The answer to a prepare of the protocol: a statement with no columns and no parameters,
-// in the shape writePacket() of mysql2's server class takes
-const prepareOk = () => {
-    // the header of 4 bytes, then 0, the id 1, and zeros for columns, parameters and warnings
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(1, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -62,6 +65,11 @@ const prepareOk = () => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 type Waited = 'statement' | 'ping' | 'use';
@@ -132,9 +140,10 @@ const listen = async (connections: number): Promise<INode> => {
             if (modes.holding) return held.push(() => ok(connection, 1));
             ok(connection, 1);
         };
-        connection.on('stmt_prepare', () => {
+        connection.on('stmt_prepare', (sql: string) => {
             connection.sequenceId = 1;
-            connection.writePacket(prepareOk());
+            connection.writePacket(prepareOk(sql));
+            prepareEnd(connection, sql);
         });
         connection.on('stmt_execute', statement);
         connection.on('query', (sql: string) => {

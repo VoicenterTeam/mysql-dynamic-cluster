@@ -11,6 +11,7 @@ import Redis from '../../src/Redis/Redis';
 // NO_BACKSLASH_ESCAPES is on, as MySQL does. A USE gets bit 0x4000, session state changed, as
 // from a server that tracks the schema. It keeps the charset of each session too, and answers
 // the SELECT of the pool that reads the session with one row
+const COM_QUERY = 0x03;
 const COM_CHANGE_USER = 0x11;
 const COM_STMT_CLOSE = 0x19;
 const COM_RESET_CONNECTION = 0x1f;
@@ -65,14 +66,22 @@ const PROBE = 'SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.character_set_cl
 // the number mysql2 has for the charset gbk, and so for the encoding it sends its text in
 const GBK = 28;
 const NAMES_GBK = 'SET NAMES gbk';
+// what mysql2 sends after a reset or a SET NAMES to read the charset of the session back. The
+// node answers with the charset the session holds
+const CHARSET_READ = 'SELECT @@character_set_client';
+// sets the charset of the session to gbk on the node, in a way mysql2 does not see, as a
+// procedure that runs SET NAMES does. Its OK header tells no change of the session
+const CALL_GBK = 'CALL set_names_gbk()';
 
-// The reply to a prepare: the id of the statement, no columns and no parameters. mysql2 sends
-// the values it was given, whatever count of parameters the reply says. In the shape
-// writePacket() of mysql2's server class takes
-const prepareOk = (statementId: number) => {
-    // the header of 4 bytes, then 0, the id, and zeros for columns, parameters and warnings
+// The reply to a prepare: the id of the statement, no columns, and a parameter for each ? of
+// the text, as a server counts them: mysql2 refuses more values than the reply says. In
+// the shape writePacket() of mysql2's server class takes. A reply with parameters is
+// followed by the EOF that ends their definitions, see prepareEnd()
+const prepareOk = (statementId: number, sql: string) => {
+    // the header of 4 bytes, then 0, the id, zero columns, the parameters and zero warnings
     const buffer = Buffer.alloc(16);
     buffer.writeUInt32LE(statementId, 5);
+    buffer.writeUInt16LE(sql.split('?').length - 1, 11);
     return {
         buffer,
         length: () => buffer.length,
@@ -81,6 +90,11 @@ const prepareOk = (statementId: number) => {
             buffer[3] = sequenceId;
         }
     };
+};
+// What a server sends after a reply of prepareOk(): the EOF that ends the definitions of the
+// parameters, when it has any. mysql2 takes it in place of the definitions
+const prepareEnd = (connection: any, sql: string) => {
+    if (sql.includes('?')) connection.writeEof();
 };
 
 // What a node does from the moment a test says so. Until then it answers everything
@@ -106,7 +120,9 @@ interface INode {
     app: () => string[],
     logins: () => number,
     // the sockets of the client that closed
-    closed: () => number
+    closed: () => number,
+    // the bytes of every text query the node got, in order, as mysql2 sent them
+    raw: () => Buffer[]
 }
 
 // `serverMode`: the sql_mode of the server has NO_BACKSLASH_ESCAPES, so every session starts
@@ -120,6 +136,7 @@ const listen = async (
     const got: { id: number, what: string }[] = [];
     const checks = new Set<number>();
     const seen = { logins: 0, closed: 0, statements: 0 };
+    const raw: Buffer[] = [];
     let mode: Mode = 'answers';
     let listening = true;
     const stop = () => {
@@ -158,6 +175,10 @@ const listen = async (
             }
         });
         connection.on('packet', (packet: any, known: boolean, code: number) => {
+            // after the header of 4 bytes and the command
+            if (code === COM_QUERY) {
+                raw.push(Buffer.from(packet.buffer.slice(packet.start + 5, packet.end)));
+            }
             if (known) return;
             // the check connection changes the user before its status query
             if (code === COM_CHANGE_USER) return ok();
@@ -189,6 +210,9 @@ const listen = async (
             if (sql.startsWith(ROWS)) {
                 return connection.writeTextResult([{ a: '1' }], [column('a')]);
             }
+            if (sql === CHARSET_READ) {
+                return connection.writeTextResult([{ c: session.charset }], [column('c')]);
+            }
             if (sql === PROBE) {
                 const row = {
                     sql_mode: session.noBackslashEscapes ? 'NO_BACKSLASH_ESCAPES' : '',
@@ -200,7 +224,7 @@ const listen = async (
             if (sql.startsWith('USE ')) return ok(0, SESSION_STATE_CHANGED);
             if (sql === NBE_ON) session.noBackslashEscapes = true;
             if (sql === NBE_OFF) session.noBackslashEscapes = false;
-            if (sql === NAMES_GBK) session.charset = 'gbk';
+            if (sql === NAMES_GBK || sql === CALL_GBK) session.charset = 'gbk';
             ok();
         };
         connection.on('query', answer);
@@ -213,7 +237,8 @@ const listen = async (
             if (mode === 'refuses the prepare') return refuse(1064, 'You have an error');
             if (mode === 'is not ready for the prepare') return refuse(1047, 'WSREP not ready');
             connection.sequenceId = 1;
-            connection.writePacket(prepareOk(++seen.statements));
+            connection.writePacket(prepareOk(++seen.statements, sql));
+            prepareEnd(connection, sql);
         });
         connection.on('stmt_execute', (...args: unknown[]) => {
             // the values, as mysql2's server class reads them from the packet
@@ -230,7 +255,8 @@ const listen = async (
         charset: (next: string) => { serverCharset = next; },
         app: () => got.filter(entry => !checks.has(entry.id)).map(entry => entry.what),
         logins: () => seen.logins,
-        closed: () => seen.closed
+        closed: () => seen.closed,
+        raw: () => raw
     };
 };
 
@@ -362,7 +388,7 @@ describe('execute()', () => {
         await cluster.execute(SELECT, ['y']);
 
         expect(node.app()).toEqual([
-            'prepare ' + SELECT, 'execute ["x"]', FAIL, 'reset', 'close 1',
+            'prepare ' + SELECT, 'execute ["x"]', FAIL, 'reset', CHARSET_READ, 'close 1',
             'prepare ' + SELECT, 'execute ["y"]'
         ]);
     });
@@ -495,8 +521,8 @@ describe('execute()', () => {
             expect([error.errno, error.sent, error.nodeId]).toEqual([1064, true, 1]);
             // the values go bound, so the sql of the error has only the placeholder
             expect(error.sql).toBe(SELECT);
-            await until(() => n1.app().includes('reset'));
-            expect(n1.app()).toEqual(['prepare ' + SELECT, 'reset']);
+            await until(() => n1.app().includes(CHARSET_READ));
+            expect(n1.app()).toEqual(['prepare ' + SELECT, 'reset', CHARSET_READ]);
             expect(n2.app()).toEqual([]);
         });
 
@@ -621,7 +647,8 @@ describe('a connection whose last header has bit 512, NO_BACKSLASH_ESCAPES', () 
 
         await cluster.query(SELECT, ['x']);
 
-        expect(node.app()).toEqual([NBE_ON, FAIL, 'reset', PROBE, "SELECT 'x' AS v"]);
+        expect(node.app())
+            .toEqual([NBE_ON, FAIL, 'reset', CHARSET_READ, PROBE, "SELECT 'x' AS v"]);
     });
 });
 
@@ -677,7 +704,7 @@ describe('a connection whose sql_mode the pool does not know', () => {
             const { error } = await settle(cluster.query(SELECT, ['x']));
 
             expect(error.code).toBe('MDC_UNSAFE_SQL_MODE');
-            expect(node.app()).toEqual([PROBE, FAIL, 'reset', PROBE]);
+            expect(node.app()).toEqual([PROBE, FAIL, 'reset', CHARSET_READ, PROBE]);
         });
 
     it('sends none for execute() or a query() that writes no value into the text',
@@ -795,21 +822,47 @@ describe('values in the text and the charset of the session (#48)', () => {
 
         expect([error, pooled.config.charsetNumber]).toEqual([undefined, login]);
         expect(node.app()).toEqual(
-            [NAMES_GBK, PROBE, "SELECT 'x' AS v", FAIL, 'reset', PROBE, "SELECT 'y' AS v"]);
+            [NAMES_GBK, CHARSET_READ, PROBE, "SELECT 'x' AS v", FAIL, 'reset', CHARSET_READ,
+                PROBE, "SELECT 'y' AS v"]);
     });
 
-    it('the charset is read again after a reset', async () => {
-        const node = await listen();
-        const cluster = await clusterOf(node);
-        await cluster.query(SELECT, ['x']);
-        node.charset('gbk');
-        await settle(cluster.query(FAIL));
+    // mysql2 reads the charset back after a reset. A change it does not see after that, such
+    // as one in a procedure, is found by the probe the reset made the pool send again
+    it('the charset is read again after a reset: a change mysql2 does not see is refused',
+        async () => {
+            const node = await listen();
+            const cluster = await clusterOf(node);
+            await cluster.query(SELECT, ['x']);
+            await settle(cluster.query(FAIL));
+            await cluster.query(CALL_GBK);
 
-        const { error } = await settle(cluster.query(SELECT, ['y']));
+            const { error } = await settle(cluster.query(SELECT, ['y']));
 
-        expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_CHARSET', false]);
-        expect(node.app()).toEqual([PROBE, "SELECT 'x' AS v", FAIL, 'reset', PROBE]);
-    });
+            expect([error.code, error.sent]).toEqual(['MDC_UNSAFE_CHARSET', false]);
+            expect(node.app()).toEqual(
+                [PROBE, "SELECT 'x' AS v", FAIL, 'reset', CHARSET_READ, CALL_GBK, PROBE]);
+        });
+
+    // Since mysql2 3.26.2 it reads the charset back after a SET NAMES and after a reset, and
+    // sends in what it read: the values go, in that charset
+    it('after a SET NAMES gbk mysql2 reads the charset back and the values go in gbk, after a ' +
+        'reset in the charset of the login again', async () => {
+            const node = await listen();
+            const cluster = await clusterOf(node);
+            await cluster.query(NAMES_GBK);
+            await cluster.query(SELECT, ['\u4e2d']);
+            await settle(cluster.query(FAIL));
+            await cluster.query(SELECT, ['\u4e2d']);
+
+            const text = (value: number[]) =>
+                Buffer.concat([Buffer.from("SELECT '"), Buffer.from(value), Buffer.from("' AS v")]);
+            const queries = node.raw().slice(-8).map(bytes => bytes.toString('latin1'));
+            // the character as gbk writes it, then as utf8mb4 writes it
+            expect(queries).toEqual([
+                NAMES_GBK, CHARSET_READ, PROBE, text([0xd6, 0xd0]).toString('latin1'), FAIL,
+                CHARSET_READ, PROBE, text([0xe4, 0xb8, 0xad]).toString('latin1')
+            ]);
+        });
 });
 
 describe('Pool.query() called directly', () => {

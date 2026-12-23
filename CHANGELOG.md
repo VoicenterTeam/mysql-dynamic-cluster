@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Changed
+
+- **mysql2 `^3.27.0` and sql-escaper `^1.10.5`**, up from `^3.24.4` and `^1.6.0`.
+- **mysql2 reads the charset of the session back.** Since mysql2 3.26.2 it sends
+  `SELECT @@character_set_client` after a reset of a connection, after a statement that may
+  change the charset, such as `SET NAMES`, and after some logins. That is one more round
+  trip per reset of a dirty connection and per `release()` of a connection of
+  `getConnection()`, which the `Com_select` of the server counts.
+- **After a `SET NAMES` or a reset, values in the text are no longer refused** with
+  `MDC_UNSAFE_CHARSET` (#48): mysql2 reads the charset back and sends in it. A charset
+  change mysql2 cannot see, such as a `SET NAMES` run through `EXECUTE` of a prepared
+  statement, is still refused with `MDC_UNSAFE_CHARSET`.
+- **Three texts with values in a comment are now refused.** sql-escaper 1.10 refuses to
+  write a `?` whose value has `*/` inside `/*! */` or `/*! 99999 */`, and a `?` right after
+  `/*M!`. `query()` and `conn.query()` of `withConnection()` reject them with the same
+  `MDC_UNSAFE_COMMENT_VALUE` as for their own check (#134), with `sent: false`, before any
+  node. `cause` holds the `TypeError` of sql-escaper. A `?` or a `:name` further inside
+  MariaDB's `/*M! */` is now replaced, as sql-escaper reads that comment as code.
+- **`execute()` with more values than its statement has `?` now rejects.** mysql2 3.25
+  refuses it after the prepare, before the execute is sent, with a `RangeError` "Too many
+  bind parameters: expected at most N, received M" and no `code`. The rejection has
+  `sent: true`, as the prepare went out, so no other node is tried. Before, the extra
+  values were dropped.
+
 ### Added
 
 - **`killOnAbort` for `withConnection()`** (#219). With `killOnAbort: true` and a `signal`, an abort while a statement of `fn` is out on the lent connection also stops it on the server. The same holds for the session probe a `conn.query()` with values in its text sends first. The pool destroys the connection as before, then sends `KILL QUERY` for its thread on a connection of its own to the same node, as `query()` does. The statements out reject with the reason at once. The call rejects with the reason of the signal only once the kill answered, failed or ran out of the `timeout` of the call, at most 10 s. A `disconnect()` ends a kill that is out.
@@ -9,6 +33,15 @@
   - `withConnection()` has no `onStep` or `onTiming`. The pool logs the result in one `info` line, and the `operation.duration` record of the attempt has the step `kill`.
   - A value that is not a boolean, other than `null`, rejects with the `TypeError` `withConnection: options.killOnAbort must be a boolean`, before any node.
   - `getConnection()` does not take it. `multiStatementQuery()` of a pool takes no signal and ignores it.
+- **`ssl`, `serverPublicKey` and `allowPublicKeyRetrieval`**, pool settings of
+  `defaultPoolSettings` and of a host, passed to mysql2 for every connection the package
+  opens. mysql2 3.26 no longer asks the server for its RSA public key over a connection
+  without TLS, so a `caching_sha2_password` login on a server with no cached entry for the
+  user failed. The package sets `allowPublicKeyRetrieval: true` by default, so logins work
+  as before. mysql2 cannot check a key it gets that way: set it to `false`, with `ssl` or
+  `serverPublicKey`, to avoid that. See
+  [configuration.md](docs/configuration.md#ssl-serverpublickey-and-allowpublickeyretrieval).
+
 
 ## 4.5.0-rc.1 (2026-12-22)
 
