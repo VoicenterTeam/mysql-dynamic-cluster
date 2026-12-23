@@ -1217,7 +1217,10 @@ export class Pool {
      * release. Rejects with the error of the borrow, `sent: false`, with what fn rejected with,
      * as it is, or with the 1047 of the first statement of fn under retryNotReady. An abort
      * while fn runs settles at once with the reason: the connection is destroyed, and the
-     * statements out reject with the reason. One operation record per attempt
+     * statements out reject with the reason. With killOnAbort and a statement or the probe out
+     * then, the attempt rejects with the reason only once the KILL QUERY for its thread is
+     * over, step 'kill', and `kill` of the outcome tells how it ended (#219). One operation
+     * record per attempt
      * @param options the options of the call, see IWithConnectionOptions
      * @param outcome filled with how far the attempt got, see ILentOutcome
      * @param format writes the values of a query() of fn into its text, as query() of the
@@ -1292,12 +1295,25 @@ export class Pool {
                     settled = true;
                     stopAbort();
                     const reason = abortReason(signal);
+                    // the server thread of a statement or the probe that is out, read before
+                    // the connection goes: killOnAbort ends it on the server too (#219)
+                    const thread = options.killOnAbort && out.size > 0 ? conn.threadId : null;
                     closed = () => reason;
                     failOut(reason);
                     dropSafely();
                     outcome.aborted = true;
-                    record(true, reason);
-                    reject(reason);
+                    if (typeof thread !== 'number') {
+                        record(true, reason);
+                        return reject(reason);
+                    }
+                    // the statements out rejected at once: only the call waits for the kill
+                    timing.step = 'kill';
+                    this._killQuery(thread, Math.min(timeout || KILL_BOUND, KILL_BOUND))
+                        .then(result => {
+                            outcome.kill = result;
+                            record(true, reason);
+                            reject(reason);
+                        });
                 };
                 stopAbort = whenAborted(signal, onAbort);
                 // packets out of order: the borrow has dropped the connection by now

@@ -1353,8 +1353,8 @@ export class GaleraCluster {
      * docs/node-api.md
      * @param fn gets the connection, see ILentConnection. The call settles with what it
      * settles with
-     * @param options signal, retryNotReady, maxRetry, timeout per statement, database and the
-     * service, see IWithConnectionOptions
+     * @param options signal, retryNotReady, maxRetry, timeout per statement, database, the
+     * service and killOnAbort, see IWithConnectionOptions
      */
     public async withConnection<T>(
         fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
@@ -1391,6 +1391,11 @@ export class GaleraCluster {
         options.signal = signal;
         if (options.timeout < 0) {
             refuse(new TypeError("withConnection: options.timeout must not be negative"));
+        }
+        // null stands for false, as undefined does (#219)
+        const killOnAbort = options.killOnAbort ?? undefined;
+        if (killOnAbort !== undefined && typeof killOnAbort !== 'boolean') {
+            refuse(new TypeError("withConnection: options.killOnAbort must be a boolean"));
         }
         const stopIfAborted = () => {
             if (!signal?.aborted) return;

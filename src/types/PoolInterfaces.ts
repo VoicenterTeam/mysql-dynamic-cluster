@@ -160,9 +160,15 @@ export interface IWithConnectionOptions {
     retryNotReady?: boolean,
     // How many nodes the call may try, as for query(). Default errorRetryCount
     maxRetry?: number,
-    // The time limit in ms of each statement of fn, of the DO 0 before a conn.query() with
-    // values in its text, and of a USE before fn. Default queryTimeout. 0 means none
+    // The time limit in ms of each statement of fn, of the session probe before a conn.query()
+    // with values in its text, and of a USE before fn. Default queryTimeout. 0 means none
     timeout?: number,
+    // With a signal only (#219). When it aborts while a statement of fn or the session probe
+    // is out on the connection, the pool sends KILL QUERY for it on a connection of its own to
+    // the same node, and the call rejects with the reason of the signal as it is once the kill
+    // answered, failed, or ran out of the timeout, at most 10 s. The statements out reject at
+    // once. No kill when nothing is out. Without it the server runs the statement on
+    killOnAbort?: boolean,
     // the database the connection is on when fn gets it. Default the one of the pool
     database?: string,
     // pin the call to a node through cluster hashing, as for query()
@@ -193,5 +199,7 @@ export interface ILentOutcome extends IQueryOutcome {
     notReady?: unknown,
     // the call rejects with what fn threw or rejected with itself, not with an error of a
     // statement: nothing is written on it
-    own?: boolean
+    own?: boolean,
+    // how the KILL QUERY of killOnAbort ended, when the abort sent one
+    kill?: KillResult
 }

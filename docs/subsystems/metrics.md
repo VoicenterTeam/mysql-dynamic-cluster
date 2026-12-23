@@ -122,7 +122,8 @@ have no step, and they record no wait. `getConnection()` records neither.
 Since 4.3.1-rc.4 (#199) an attempt of `withConnection()` records both too,
 from the same `timing` of the borrow: `queue`, `probe` or `prepare` when the
 borrow failed, and `statement` from the moment `fn` is called, whether or
-not `fn` sends anything. Its records carry no SQL, so no
+not `fn` sends anything. An abort that sent the `KILL QUERY` of
+`killOnAbort` ends it in `kill` (#219). Its records carry no SQL, so no
 `db.operation.name`, on `operation.duration` and on `query.duration` alike:
 `fn` may send any statements. The time of `fn` counts in both.
 

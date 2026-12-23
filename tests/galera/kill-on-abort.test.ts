@@ -2,7 +2,8 @@ import mysqlPromise from 'mysql2/promise';
 import { createPoolCluster } from '../../index';
 import { cleanUp, describeRig, logger, readEnv, rootTo, until } from './support';
 
-// #219 on the Galera rig, MySQL 8.0.42: with killOnAbort, the statement of a call that aborted
+// #219 on the Galera rig, MySQL 8.0.42: with killOnAbort, the statement of a call that aborted,
+// also one inside fn of withConnection(),
 // no longer runs on the server by the time the call settled, as measured here: the server
 // answers the KILL once it marked the statement, which stops at its next check. Without it the
 // server runs it on, since it notices the closed connection only when it writes to it. One
@@ -82,6 +83,21 @@ describeRig('killOnAbort on Galera', () => {
         expect(error).toBe(reason);
         expect(still).toEqual([]);
     });
+
+    it('a long SELECT inside fn of withConnection() no longer runs once the call settled',
+        async () => {
+            const controller = new AbortController();
+            const settled = cluster.withConnection(conn => conn.query(LONG_SELECT), {
+                signal: controller.signal, timeout: 60000, killOnAbort: true
+            }).then(() => 'resolved', (error: unknown) => error);
+            await until(async () => (await running(LONG_SELECT)).length > 0,
+                'the statement to run', 10000);
+            const reason = new Error('given up');
+            controller.abort(reason);
+
+            expect(await settled).toBe(reason);
+            expect(await running(LONG_SELECT)).toEqual([]);
+        });
 
     it('without the option the SELECT runs on after the call settled', async () => {
         const { error, reason, still } = await abortWhenRunning(LONG_SELECT, {});

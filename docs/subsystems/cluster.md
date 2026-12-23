@@ -852,12 +852,24 @@ practical case on one node. Each aborted call opens its own kill
 connection, outside `connectionLimit`, with no limit on how many are out
 at once.
 
-It is an option of a call only, for `query()` and `execute()`, and does
-something only with a `signal`. `null` counts as `false`. Any other value
-that is not a boolean rejects with the `TypeError` `query:
-options.killOnAbort must be a boolean` and `sent: false`, before any node.
-`withConnection()` and `getConnection()` do not take it, and
-`multiStatementQuery()` leaves it out.
+It is an option of a call only, for `query()`, `execute()` and
+`withConnection()`, and does something only with a `signal`. `null` counts
+as `false`. Any other value that is not a boolean rejects with the
+`TypeError` `query: options.killOnAbort must be a boolean` and `sent:
+false`, before any node, and for `withConnection()` with `withConnection:
+options.killOnAbort must be a boolean`. `getConnection()` does not take
+it, and `multiStatementQuery()` leaves it out: it takes no signal.
+
+For `withConnection()` the kill goes when the signal aborts while a
+statement of `fn` or the session probe of `askSession()` is out on the
+lent connection, see [`withConnection()`](#withconnection). The
+statements out reject with the reason at once, as without the option.
+Only the promise of the call waits for the kill, with the same bound: the
+`timeout` of the call, at most 10 s. With nothing out, such as `fn`
+between two statements or before it got the connection, no kill is sent.
+`withConnection()` has no `onStep` and no `onTiming`: the `info` line of
+the pool tells the result, and `kill` of `ILentOutcome` holds it for the
+cluster, which reads nothing of it yet.
 
 ### `execute()` and bound values
 
@@ -1043,8 +1055,9 @@ The method has a node loop of its own. `query()` is untouched: the two share
 
 1. **Refusals before any node**, each with `sent: false` and one failed
    `query.duration` record: `fn` that is no function, a `signal` that is no
-   signal (`_isAbortSignal`), a negative `timeout`. An aborted signal rejects
-   with its reason. `maxRetry` defaults to `_errorRetryCount`.
+   signal (`_isAbortSignal`), a negative `timeout`, a `killOnAbort` that is
+   no boolean and not `null` (#219). An aborted signal rejects with its
+   reason. `maxRetry` defaults to `_errorRetryCount`.
 2. **Service and nodes**, as steps 3 to 5 of `query()`: the lookup of a
    `serviceName`, `_getActivePools(serviceId)`, `_maxRetryCount`. No Redis at
    any point. `MDC_NO_NODE_AVAILABLE` gets `sent: false`.
@@ -1145,7 +1158,12 @@ itself at `debug`.
   reason as the error of each later statement, and `_borrow.drop(conn)` runs
   with no error argument. `drop()` of ServerFlags hands its argument to
   `stream.destroy()`, and a reason that is no `Error`, such as a string, would
-  throw inside the socket handler of mysql2. No `realFailure()`.
+  throw inside the socket handler of mysql2. No `realFailure()`. With
+  `killOnAbort` and something in `out`, a statement or the probe, the
+  `threadId` of the connection is read before the drop. After the drop
+  `_killQuery(thread, bound)` runs with the bound of `query()`, the step
+  becomes `kill`, and the attempt records and rejects with the reason once
+  the kill is over, with its result in `outcome.kill` (#219).
 - **`fn` settles.** The connection closes, and every later call rejects with
   `MDC_CONNECTION_CLOSED` and `sent: false`. A statement still out logs one
   `warn` line and rejects with `MDC_CONNECTION_CLOSED` and `sent: true`. Its
@@ -1158,7 +1176,7 @@ itself at `debug`.
   `outcome.own` is set when that is no error a statement rejected with.
 - **Metrics.** One `Metrics.recordOperation` per attempt, with `step` and
   `waitSeconds` from `timing`. The step is `statement` from the moment `fn`
-  is called. No `sql`, so no `db.operation.name`, and no slow-query warning:
+  is called, and `kill` for an abort that sent the kill of `killOnAbort`. No `sql`, so no `db.operation.name`, and no slow-query warning:
   the time is the one of `fn`. No new Metrics method, see
   [metrics.md](./metrics.md#adding-a-new-metric).
 

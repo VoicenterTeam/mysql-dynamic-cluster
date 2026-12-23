@@ -254,14 +254,15 @@ export const told = cluster.query('SELECT 1', undefined, {
         expect(compileApp(declarations, timed)).toEqual([]);
     });
 
-    // withConnection (#199): the two types, and the member typed with them
+    // withConnection (#199): the two types, and the member typed with them. The field
+    // killOnAbort of withConnection came with #219
     const lentApp = app + `
 import type { ILentConnection, IWithConnectionOptions } from './index';
 
 export const lentTypes: [
     Same<IWithConnectionOptions, {
         signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
-        database?: string; serviceId?: number; serviceName?: string
+        database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean
     }>,
     Same<ILentConnection['nodeId'], number>,
     Same<Cluster['withConnection'], <T>(

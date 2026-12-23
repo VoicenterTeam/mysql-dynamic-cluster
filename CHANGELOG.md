@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`killOnAbort` for `withConnection()`** (#219). With `killOnAbort: true` and a `signal`, an abort while a statement of `fn` is out on the lent connection also stops it on the server. The same holds for the session probe a `conn.query()` with values in its text sends first. The pool destroys the connection as before, then sends `KILL QUERY` for its thread on a connection of its own to the same node, as `query()` does. The statements out reject with the reason at once. The call rejects with the reason of the signal only once the kill answered, failed or ran out of the `timeout` of the call, at most 10 s. A `disconnect()` ends a kill that is out.
+  - No kill when nothing of `fn` is out at the abort, such as between two awaited statements.
+  - `withConnection()` has no `onStep` or `onTiming`. The pool logs the result in one `info` line, and the `operation.duration` record of the attempt has the step `kill`.
+  - A value that is not a boolean, other than `null`, rejects with the `TypeError` `withConnection: options.killOnAbort must be a boolean`, before any node.
+  - `getConnection()` does not take it. `multiStatementQuery()` of a pool takes no signal and ignores it.
+
 ## 4.5.0-rc.1 (2026-12-22)
 
 ### Added
