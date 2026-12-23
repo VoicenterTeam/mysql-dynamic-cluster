@@ -255,14 +255,15 @@ export const told = cluster.query('SELECT 1', undefined, {
     });
 
     // withConnection (#199): the two types, and the member typed with them. The field
-    // killOnAbort of withConnection came with #219
+    // killOnAbort of withConnection came with #219, killTimeout with 4.5.0-rc.3
     const lentApp = app + `
 import type { ILentConnection, IWithConnectionOptions } from './index';
 
 export const lentTypes: [
     Same<IWithConnectionOptions, {
         signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
-        database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean
+        database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean;
+        killTimeout?: number
     }>,
     Same<ILentConnection['nodeId'], number>,
     Same<Cluster['withConnection'], <T>(

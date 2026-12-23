@@ -412,3 +412,74 @@ describe('killOnAbort of withConnection()', () => {
             expect(node.silentThread()).toBeUndefined();
         });
 });
+
+// The killTimeout option of withConnection(): the ms the KILL QUERY of killOnAbort may take, in
+// place of the bound that comes from the timeout of the call
+describe('killTimeout of withConnection()', () => {
+    it.each([
+        [{ timeout: 0, killTimeout: 1500 }, 1500],
+        [{ timeout: 400, killTimeout: 10000 }, 10000],
+        [{ timeout: 60000, killTimeout: 1 }, 1],
+        [{ timeout: 400 }, 400],
+        [{ timeout: 60000, killTimeout: null }, 10000]
+    ])('gives the kill the bound of %j: %d', async (options, bound) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+            .mockResolvedValue('timed out' as never);
+
+        const { error, reason, outcome } =
+            await abortedCall(node, cluster, { killOnAbort: true, ...options });
+
+        expect(error).toBe(reason);
+        expect(killQuery).toHaveBeenCalledTimes(1);
+        expect(killQuery).toHaveBeenCalledWith(node.silentThread(), bound);
+        expect(outcome.kill).toBe('timed out');
+    });
+
+    it('rejects at the killTimeout when the KILL gets no answer: timed out', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.kill('never answers');
+
+        const { error, reason, waited, outcome } = await abortedCall(node, cluster,
+            { killOnAbort: true, timeout: 60000, killTimeout: 300 });
+
+        expect(error).toBe(reason);
+        expect(outcome.kill).toBe('timed out');
+        expect(waited).toBeGreaterThanOrEqual(280);
+        // well before the 10 s the timeout of the call gives the kill
+        expect(waited).toBeLessThan(5000);
+    });
+
+    it('is ignored without killOnAbort: no KILL, the call rejects at once', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, waited, outcome } =
+            await abortedCall(node, cluster, { killTimeout: 5000 });
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        // well before the timeout of the call, 3000
+        expect(waited).toBeLessThan(1500);
+        expect('kill' in outcome).toBe(false);
+    });
+
+    it.each([
+        ['0', 0], ['a negative number', -1], ['a number above 10000', 10001], ['NaN', NaN],
+        ['Infinity', Infinity], ['a fraction', 1.5], ['a string', '500'], ['a boolean', true]
+    ])('refuses %s before any node, also without killOnAbort', async (_name, killTimeout) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        const fn = jest.fn(sendsSilent);
+
+        const error = await cluster.withConnection(fn, { killTimeout, timeout: 500 })
+            .catch((e: any) => e);
+
+        expect([error instanceof TypeError, error.message, error.sent]).toEqual([true,
+            'withConnection: options.killTimeout must be an integer from 1 to 10000', false]);
+        expect(fn).not.toHaveBeenCalled();
+        expect(node.silentThread()).toBeUndefined();
+    });
+});

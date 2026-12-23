@@ -21,7 +21,7 @@ import { cacheKey } from "../utils/CacheKey";
 import { IRedisData } from "../types/RedisInterfaces";
 import { IdleConnectionReaper, IIdlePing } from './IdleConnectionReaper';
 import { CheckConnection } from './CheckConnection';
-import { flagsForServer, IServerGreeting, IServerProbe, probeServer } from './ServerFlags';
+import { drop, flagsForServer, IServerGreeting, IServerProbe, probeServer } from './ServerFlags';
 import { Reply, SESSION_PROBE, SessionState } from './SessionState';
 import { Borrow } from './Borrow';
 import { abortReason, isBroken, NOT_READY, timeoutError, whenAborted } from '../utils/Abort';
@@ -49,10 +49,10 @@ export interface IPoolCall {
     timing?: IAttemptTiming
 }
 
-// The bound of the KILL QUERY of killOnAbort, in ms (#219): the timeout of the call, at most
-// this, and this for a call with none. A node that does not answer a login and a KILL in it is
-// taken as gone
-const KILL_BOUND = 10000;
+// The bound of the KILL QUERY of killOnAbort, in ms (#219): the killTimeout of the call, else
+// its timeout, at most this, and this for a call with neither. Also the largest killTimeout.
+// A node that does not answer a login and a KILL in it is taken as gone
+export const KILL_BOUND = 10000;
 // what MySQL answers a KILL of a thread it does not have
 const ER_NO_SUCH_THREAD = 1094;
 // What mysql2 fails the commands with that waited behind its read-back of the charset, after
@@ -576,7 +576,7 @@ export class Pool {
                 if (typeof thread !== 'number') return abort(reason);
                 timing.step = 'kill';
                 timing.enter?.('kill');
-                const bound = Math.min(
+                const bound = queryOptions.killTimeout ?? Math.min(
                     Pool._withinTimer(queryOptions.timeout) || KILL_BOUND, KILL_BOUND);
                 this._killQuery(thread, bound).then(result => {
                     timing.kill = result;
@@ -691,9 +691,11 @@ export class Pool {
                 clearTimeout(timer);
                 this._kills.delete(cancel);
                 try {
-                    // a connection that answered goes with COM_QUIT, any other without it
+                    // A connection that answered goes with COM_QUIT. Any other is closed with its
+                    // socket: mysql2's destroy() alone leaves it half-open on a node that does
+                    // not answer
                     if (result === 'killed' || result === 'gone') connection?.end(() => undefined);
-                    else connection?.destroy();
+                    else if (connection) drop(connection);
                 } catch {
                     // it is gone already
                 }
@@ -703,6 +705,8 @@ export class Pool {
                 resolve(result);
             };
             const timer = setTimeout(() => finish('timed out'), bound);
+            // a kill that is out keeps no process alive: a process that exits may not send it
+            timer.unref();
             const cancel = () => finish('failed');
             this._kills.add(cancel);
             // the app disconnected the pool, and a statement that was out ran on: no new login
@@ -711,6 +715,13 @@ export class Pool {
                 connection = mysql.createConnection({
                     ...this._connectionOptions(), ...this._flagsOption, connectTimeout: bound
                 });
+                // Nor do its socket and mysql2's timer of the login. mysql2 makes both in its
+                // constructor: the net.Socket, which a TLS socket wraps later, and the timer
+                const opened = connection as unknown as {
+                    stream?: { unref(): void }, connectTimeout?: { unref(): void } | null
+                };
+                opened.stream?.unref();
+                opened.connectTimeout?.unref();
                 // a failed login comes here and to the callback below: the first one counts
                 connection.on('error', () => finish('failed'));
                 connection.query({ sql: 'KILL QUERY ' + Math.trunc(thread) }, error => {
@@ -1331,7 +1342,9 @@ export class Pool {
                     }
                     // the statements out rejected at once: only the call waits for the kill
                     timing.step = 'kill';
-                    this._killQuery(thread, Math.min(timeout || KILL_BOUND, KILL_BOUND))
+                    const bound =
+                        options.killTimeout ?? Math.min(timeout || KILL_BOUND, KILL_BOUND);
+                    this._killQuery(thread, bound)
                         .then(result => {
                             outcome.kill = result;
                             record(true, reason);

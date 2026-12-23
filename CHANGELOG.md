@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`killTimeout`, an option of `query()`, `execute()` and `withConnection()`.** The ms the
+  `KILL QUERY` of `killOnAbort` may take, its login included. When set, it is the bound of the
+  kill in place of the `timeout` of the call, at most 10 s. Left out, the bound stays as it
+  was. This lets a call with `timeout: 0` keep a kill that hangs short.
+  - An integer from 1 to 10000, both ends valid, so `1` is taken as 1 ms. Any other value
+    but `undefined` or `null` rejects with the `TypeError` `query: options.killTimeout must
+    be an integer from 1 to 10000`, or `withConnection: ...`, with `sent: false`, before any
+    node. That holds without `killOnAbort` too.
+  - Used only when a kill is sent: with `killOnAbort`, a `signal`, and a statement out.
+
+### Changed
+
+- **A `KILL QUERY` of `killOnAbort` that is out no longer keeps the Node process alive.** Its
+  timer, the socket of its connection and the login timer of mysql2 are unref'd. Before, a
+  kill that hung held the process up to 10 s at exit unless `disconnect()` ran.
+  - This matters only when nothing else keeps Node alive. The process may then exit with the
+    kill out, and nothing settles: there is no `KillResult`, `onTiming` is not called, and
+    the call neither resolves nor rejects. The `KILL` may not have reached the node, and the
+    statement then runs on.
+  - While the process lives nothing changes. The kill ends as `killed`, `gone`, `timed out`
+    or `failed` and settles the call, and `disconnect()` ends a kill that is out as `failed`.
+
+### Fixed
+
+- **A `KILL QUERY` of `killOnAbort` that timed out or failed left its socket half-open**
+  (since 4.5.0-rc.1, #219). mysql2's `destroy()` only ends the writing side, so on a node that did not answer the
+  socket stayed open. The pool now destroys the socket too. A kill that was answered still
+  logs out as before.
+
 ## 4.5.0-rc.2 (2026-12-23)
 
 ### Changed

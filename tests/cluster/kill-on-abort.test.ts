@@ -76,6 +76,8 @@ interface INode {
     // what it does with the USE of a connection and with a KILL from now on
     ignoreUse: () => void,
     kill: (next: Kill) => void,
+    // a new connection gets no greeting from now on, so its login never ends. The open ones stay
+    hangLogin: () => void,
     // a new connection is refused from now on. The open ones stay
     stop: () => void,
     // the thread id of the connection that got the statement of the app, once one did
@@ -98,6 +100,7 @@ const listen = async (): Promise<INode> => {
     let used = false;
     let kill: Kill = 'answers';
     let listening = true;
+    let loginHangs = false;
     let statements = 0;
     const ok = (connection: any) => {
         connection.sequenceId = 1;
@@ -112,6 +115,7 @@ const listen = async (): Promise<INode> => {
         const thread = opened.length;
         connection.on('error', () => undefined);
         connection.stream.on('close', () => closed.push(thread));
+        if (loginHangs) return;
         connection.serverHandshake({
             protocolVersion: 10,
             serverVersion: '8.0.36',
@@ -162,6 +166,7 @@ const listen = async (): Promise<INode> => {
         port: (server._server.address() as AddressInfo).port,
         ignoreUse: () => { ignoreUse = true; },
         kill: next => { kill = next; },
+        hangLogin: () => { loginHangs = true; },
         stop: () => {
             if (listening) server.close();
             listening = false;
@@ -406,4 +411,186 @@ describe('killOnAbort', () => {
 
         expect([error instanceof TypeError, error.message]).toEqual([true, message]);
     });
+});
+
+// The killTimeout option: the ms the KILL QUERY of killOnAbort may take, in place of the bound
+// that comes from the timeout of the call
+describe('killTimeout', () => {
+    // a bound no other timer of a call has, so the timer of the kill can be told
+    const KILL_HOLD = 4321;
+
+    it.each([
+        ['query', { timeout: 0, killTimeout: 1500 }, 1500],
+        ['query', { timeout: 400, killTimeout: 10000 }, 10000],
+        ['execute', { timeout: 60000, killTimeout: 1 }, 1]
+    ] as const)('gives the kill of %s the bound it names, %j', async (call, options, bound) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+            .mockResolvedValue('timed out' as never);
+
+        const { error, reason, timing } =
+            await abortedCall(node, cluster, { killOnAbort: true, ...options }, call);
+
+        expect(error).toBe(reason);
+        expect(killQuery).toHaveBeenCalledTimes(1);
+        expect(killQuery).toHaveBeenCalledWith(node.statementThread(), bound);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'timed out' });
+    });
+
+    it.each([
+        ['left out', { timeout: 400 }, 400],
+        ['left out', { timeout: 0 }, 10000],
+        ['null', { timeout: 60000, killTimeout: null }, 10000]
+    ])('keeps the bound of the timeout of the call when it is %s, %j',
+        async (_name, options, bound) => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+                .mockResolvedValue('timed out' as never);
+
+            await abortedCall(node, cluster, { killOnAbort: true, ...options });
+
+            expect(killQuery).toHaveBeenCalledWith(node.statementThread(), bound);
+        });
+
+    it('ends the call at the killTimeout when the KILL gets no answer: timed out', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        node.kill('never answers');
+
+        const { error, reason, timing, waited } = await abortedCall(node, cluster,
+            { killOnAbort: true, timeout: 60000, killTimeout: 300 });
+
+        expect(error).toBe(reason);
+        expect(timing).toMatchObject({ step: 'kill', kill: 'timed out' });
+        expect(waited).toBeGreaterThanOrEqual(280);
+        // well before the 10 s the timeout of the call gives the kill
+        expect(waited).toBeLessThan(5000);
+    });
+
+    it('is ignored without killOnAbort: no KILL, the call settles at once', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const { error, reason, timing, waited } =
+            await abortedCall(node, cluster, { killTimeout: 5000 });
+
+        expect(error).toBe(reason);
+        expect(node.kills()).toEqual([]);
+        // well before the timeout of the call, 3000
+        expect(waited).toBeLessThan(1500);
+        expect(timing.step).toBe('statement');
+        expect('kill' in timing).toBe(false);
+    });
+
+    it('is ignored without a signal', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const result = await cluster.query('DO 1', undefined,
+            { killOnAbort: true, killTimeout: 300, redis: false });
+
+        expect(result).toMatchObject({ affectedRows: 0 });
+        expect(node.kills()).toEqual([]);
+    });
+
+    it.each([
+        ['0', 0], ['a negative number', -1], ['a number above 10000', 10001], ['NaN', NaN],
+        ['Infinity', Infinity], ['a fraction', 1.5], ['a string', '500'], ['a boolean', true]
+    ])('refuses %s in query() and execute() before any node, also without killOnAbort',
+        async (_name, killTimeout) => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+
+            const refusals = await Promise.all(['query', 'execute'].map(call =>
+                cluster[call](APP_SQL, [], { killTimeout, redis: false, timeout: 500 })
+                    .catch((e: any) => [e instanceof TypeError, e.message, e.sent])));
+
+            const message = 'query: options.killTimeout must be an integer from 1 to 10000';
+            expect(refusals).toEqual([[true, message, false], [true, message, false]]);
+            expect(node.statementThread()).toBeUndefined();
+        });
+
+    // A kill that is out keeps no process alive: the handles of its timers and of the socket
+    // of its connection do not hold the event loop. Read while it is out, then the app
+    // disconnects, which ends it
+    const heldWhileOut = async (node: INode, cluster: any, hang: () => void,
+        out: (killer: any) => boolean) => {
+        const timers = jest.spyOn(globalThis, 'setTimeout');
+        const opens = jest.spyOn(mysql, 'createConnection');
+        // the connection of the kill: the one opened with its bound
+        const killer = (): any => opens.mock.results.find((_result, at) =>
+            (opens.mock.calls[at][0] as any).connectTimeout === KILL_HOLD)?.value;
+        let held: unknown = 'never read';
+
+        const { timing } = await abortedCall(node, cluster,
+            { killOnAbort: true, timeout: 60000, killTimeout: KILL_HOLD }, 'query', () => {
+                if (node.statementThread() === undefined) return false;
+                hang();
+                until(() => killer() !== undefined && out(killer()), 'the kill').then(() => {
+                    const timer = timers.mock.results.find((_result, at) =>
+                        timers.mock.calls[at][1] === KILL_HOLD)?.value;
+                    const connection = killer();
+                    held = {
+                        timer: timer?.hasRef(),
+                        connectTimer: connection.connectTimeout?.hasRef() ?? 'none',
+                        socket: connection.stream._handle?.hasRef()
+                    };
+                }).catch(error => { held = error; }).finally(() => cluster.disconnect());
+                return true;
+            });
+
+        expect(timing).toMatchObject({ step: 'kill', kill: 'failed' });
+        return held;
+    };
+
+    it('keeps no process alive while its KILL is out', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const held = await heldWhileOut(node, cluster, () => node.kill('never answers'),
+            () => node.kills().length === 1);
+
+        // mysql2 clears its connect timer once the login ended
+        expect(held).toEqual({ timer: false, connectTimer: 'none', socket: false });
+    });
+
+    it('keeps no process alive while its login is out', async () => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+
+        const held = await heldWhileOut(node, cluster, () => node.hangLogin(),
+            killer => killer.connectTimeout !== null);
+
+        expect(node.kills()).toEqual([]);
+        expect(held).toEqual({ timer: false, connectTimer: false, socket: false });
+    });
+
+    // mysql2's destroy() only ends the writing side of the socket: a node that does not
+    // answer would keep it half-open. Read as the call settles, before the event loop turns
+    // again: a FIN of the node needs a round trip to close the socket on its own
+    it.each([
+        ['its KILL gets no answer', (node: INode) => node.kill('never answers')],
+        ['its login hangs', (node: INode) => node.hangLogin()]
+    ])('destroys the socket of a kill that timed out as the call settles, when %s',
+        async (_name, hang) => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const opens = jest.spyOn(mysql, 'createConnection');
+
+            const { error, reason, timing } = await abortedCall(node, cluster,
+                { killOnAbort: true, timeout: 60000, killTimeout: 300 }, 'query', () => {
+                    if (node.statementThread() === undefined) return false;
+                    hang(node);
+                    return true;
+                });
+            const killer: any = opens.mock.results.find((_result, at) =>
+                (opens.mock.calls[at][0] as any).connectTimeout === 300)?.value;
+            const destroyed = killer?.stream.destroyed;
+
+            expect(error).toBe(reason);
+            expect(timing).toMatchObject({ step: 'kill', kill: 'timed out' });
+            expect(destroyed).toBe(true);
+        });
 });

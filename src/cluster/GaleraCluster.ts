@@ -16,7 +16,7 @@ import { PoolConnection } from 'mysql2';
 // The format() and escape() mysql2 exports are these. Taken from the package's own dependency,
 // 1.6 or later, whatever copy mysql2 resolves (#121)
 import { escape as escapeValue, format as formatValues } from 'sql-escaper';
-import { IPoolCall, Pool } from "../pool/Pool";
+import { IPoolCall, KILL_BOUND, Pool } from "../pool/Pool";
 import { abortReason } from "../utils/Abort";
 import { failureText } from "../utils/FailureText";
 import { ClusterHashing } from "./ClusterHashing";
@@ -578,6 +578,16 @@ export class GaleraCluster {
         const killOnAbort = queryOptions.killOnAbort ?? undefined;
         if (killOnAbort !== undefined && typeof killOnAbort !== 'boolean') {
             const error = new TypeError("query: options.killOnAbort must be a boolean");
+            Object.assign(error, { sent: false });
+            record(undefined, error);
+            throw error;
+        }
+        // null stands for none, as undefined does. Checked without killOnAbort too
+        const killTimeout = queryOptions.killTimeout ?? undefined;
+        if (killTimeout !== undefined && !(Number.isInteger(killTimeout) && killTimeout >= 1
+            && killTimeout <= KILL_BOUND)) {
+            const error = new TypeError(
+                `query: options.killTimeout must be an integer from 1 to ${KILL_BOUND}`);
             Object.assign(error, { sent: false });
             record(undefined, error);
             throw error;
@@ -1414,7 +1424,7 @@ export class GaleraCluster {
      * @param fn gets the connection, see ILentConnection. The call settles with what it
      * settles with
      * @param options signal, retryNotReady, maxRetry, timeout per statement, database, the
-     * service and killOnAbort, see IWithConnectionOptions
+     * service, killOnAbort and killTimeout, see IWithConnectionOptions
      */
     public async withConnection<T>(
         fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
@@ -1456,6 +1466,13 @@ export class GaleraCluster {
         const killOnAbort = options.killOnAbort ?? undefined;
         if (killOnAbort !== undefined && typeof killOnAbort !== 'boolean') {
             refuse(new TypeError("withConnection: options.killOnAbort must be a boolean"));
+        }
+        // null stands for none, as undefined does. Checked without killOnAbort too
+        const killTimeout = options.killTimeout ?? undefined;
+        if (killTimeout !== undefined && !(Number.isInteger(killTimeout) && killTimeout >= 1
+            && killTimeout <= KILL_BOUND)) {
+            refuse(new TypeError(
+                `withConnection: options.killTimeout must be an integer from 1 to ${KILL_BOUND}`));
         }
         const stopIfAborted = () => {
             if (!signal?.aborted) return;

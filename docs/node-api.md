@@ -427,7 +427,8 @@ interface ILentConnection {
 }
 interface IWithConnectionOptions {
     signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
-    database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean
+    database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean;
+    killTimeout?: number
 }
 ```
 
@@ -480,6 +481,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `database` | the one of the pool | The database the connection is on when `fn` gets it. With none here and none for the pool no `USE` is sent: `fn` gets the connection on the database an earlier caller left it on, or on none (#186). Pass `database` there, or write `schema.table`. |
 | `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
 | `killOnAbort` | `false` | With a `signal` only. An abort while a statement of `fn` is out also stops it on the server, see [The signal](#the-signal-of-withconnection). `null` counts as `false`. Since #219. |
+| `killTimeout` | the `timeout`, at most 10000 | The ms the kill of `killOnAbort` may take, its login included. An integer from 1 to 10000, both ends valid. It replaces the bound that comes from `timeout`, so a call with `timeout: 0` can keep a kill that hangs short. Used only when a kill is sent. `null` counts as left out. Since 4.5.0-rc.3. |
 
 There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
 
@@ -544,7 +546,7 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |
 | The reason of the `signal`, as it is | The signal aborted, see below |
 | `Error` with `code: 'MDC_NO_NODE_AVAILABLE'` and `sent: false` | No node is valid |
-| `TypeError` with `sent: false` | `fn` is not a function, `signal` is not a signal, `timeout` is negative, or `killOnAbort` is not a boolean: `withConnection: options.killOnAbort must be a boolean`. No node is asked |
+| `TypeError` with `sent: false` | `fn` is not a function, `signal` is not a signal, `timeout` is negative, `killOnAbort` is not a boolean (`withConnection: options.killOnAbort must be a boolean`), or `killTimeout` is not an integer from 1 to 10000 (`withConnection: options.killTimeout must be an integer from 1 to 10000`, also without `killOnAbort`). No node is asked |
 
 A statement error that `fn` catches does not end the call: `fn` decides. `conn.query()` with
 values refuses before mysql2 gets the statement, with `sent: false`, in the cases `query()`
@@ -649,10 +651,14 @@ probe before a `conn.query()` with values in its text, also stops that statement
 The connection is destroyed as above. Then the pool opens a connection of its own to the same
 node and sends `KILL QUERY` with the thread id of the destroyed connection. The statements out
 reject with the reason at once. The call rejects with the reason only once the kill answered,
-failed, or ran out of the `timeout` of the call, at most 10 s. A `disconnect()` ends a kill
-that is out. When nothing of `fn` is out at the abort, such as between two awaited statements,
-no kill is sent and the call rejects at once. There is no `onStep` or `onTiming`: the pool logs
-the result of the kill in one `info` line. A write of `fn` may still have run, and a statement
+failed, or ran out of its bound: `killTimeout` when set, else the `timeout` of the call, at
+most 10 s. A `disconnect()` ends a kill that is out as `failed`. A kill that is out does not
+keep the process alive. When nothing else does, the process may exit with the kill out, and
+then nothing settles: the kill has no result, no `info` line is logged, and the call neither
+resolves nor rejects. The statement may then run on. While the process lives nothing changes.
+When nothing of `fn` is out at the abort, such as between two awaited statements, no kill is
+sent and the call rejects at once. There is no `onStep` or `onTiming`: the pool logs the result
+of the kill in one `info` line. A write of `fn` may still have run, and a statement
 that had finished stays done. See [The `killOnAbort`
 option](subsystems/cluster.md#the-killonabort-option) for how the kill works and its limits,
 such as a host that is a proxy in front of several nodes.

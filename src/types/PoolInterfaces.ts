@@ -70,12 +70,16 @@ export interface IQueryOptions {
     onStep?: (step: QueryStep, nodeId: number) => void,
     // With a signal only (#219). When it aborts after the statement was sent, the pool sends
     // KILL QUERY for it on a connection of its own to the same node, and the call settles once
-    // the kill answered, failed, or ran out of the timeout of the call, at most 10 s: step
-    // 'kill', and `kill` in onTiming. The server answers once it marked the statement to stop.
-    // The call still rejects with the reason of the signal as it is. A write may have run
-    // before the kill. Without it, as before: the call settles at once, and the server runs
-    // the statement on
-    killOnAbort?: boolean
+    // the kill answered, failed, or ran out of killTimeout, else the timeout of the call, at
+    // most 10 s: step 'kill', and `kill` in onTiming. The server answers once it marked the
+    // statement to stop. The call still rejects with the reason of the signal as it is. A
+    // write may have run before the kill. Without it, as before: the call settles at once,
+    // and the server runs the statement on
+    killOnAbort?: boolean,
+    // The ms the KILL QUERY of killOnAbort may take, its login included, in place of the
+    // timeout of the call. An integer from 1 to 10000. Used only when a kill is sent. null
+    // counts as left out. A kill that is out keeps no process alive
+    killTimeout?: number
 }
 
 // Where an attempt of a query ended: waiting for a connection of the pool, in mysql2's queue
@@ -166,9 +170,12 @@ export interface IWithConnectionOptions {
     // With a signal only (#219). When it aborts while a statement of fn or the session probe
     // is out on the connection, the pool sends KILL QUERY for it on a connection of its own to
     // the same node, and the call rejects with the reason of the signal as it is once the kill
-    // answered, failed, or ran out of the timeout, at most 10 s. The statements out reject at
-    // once. No kill when nothing is out. Without it the server runs the statement on
+    // answered, failed, or ran out of killTimeout, else the timeout, at most 10 s. The
+    // statements out reject at once. No kill when nothing is out. Without it the server runs
+    // the statement on
     killOnAbort?: boolean,
+    // The ms the KILL QUERY of killOnAbort may take, as for query()
+    killTimeout?: number,
     // the database the connection is on when fn gets it. Default the one of the pool
     database?: string,
     // pin the call to a node through cluster hashing, as for query()

@@ -236,6 +236,9 @@ Signature:
   after `onTiming`: see [The `onStep` option](#the-onstep-option).
 - `killOnAbort` gets no default. `null` counts as `false`. It is checked
   right after `onStep`: see [The `killOnAbort` option](#the-killonabort-option).
+- `killTimeout` gets no default. `null` counts as left out. It is checked
+  right after `killOnAbort`, also without it: see
+  [The `killOnAbort` option](#the-killonabort-option).
 
 ### 2. Metrics
 
@@ -841,12 +844,32 @@ same node, with the settings and the flags of its pool and outside its
 `connectionLimit`, and sends `KILL QUERY` with the `threadId` of the
 destroyed connection. The call rejects with the reason of the signal as it
 is, only once the kill answered, failed or ran out of its bound: the
-`timeout` of the call, at most 10 s, and 10 s for a call with none. The
-login and the `KILL` share that bound. A `disconnect()` of the pool ends a
-kill that is out as `failed`, so its call settles then. mysql2 lets a
+`killTimeout` of the call when it has one, else its `timeout`, at most
+10 s, and 10 s for a call with neither. The login and the `KILL` share
+that bound. A kill that was answered logs out. One that timed out or
+failed is closed with its socket, so none is left half-open on a node that
+does not answer. A `disconnect()` of the pool ends a kill that is out as
+`failed`, so its call settles then. mysql2 lets a
 statement that is out run on after a `disconnect()`, and an abort of it
 then sends no kill and ends as `failed` at once. An abort before the
 statement went out sends no kill: nothing ran.
+
+`killTimeout` is the bound in ms, an integer from 1 to 10000. Both ends
+are valid, so 1 is taken as it is: the login and the `KILL` get 1 ms. It
+replaces the bound that comes from `timeout`, also when it is longer than
+the `timeout`. A call with `timeout: 0` can keep a kill that hangs to a
+short bound this way. It is used only when a kill is sent, so it does
+nothing without `killOnAbort` or a `signal`.
+
+A kill that is out does not keep the Node process alive. The timer of its
+bound, the socket of its connection and the timer mysql2 starts for the
+login are unref'd. That matters only when nothing else keeps Node alive:
+the process may then exit with the kill out. Nothing settles then. The
+call gets no `KillResult`, `onTiming` is not called, and the call neither
+resolves nor rejects. The `KILL` may not have reached the node, and the
+statement then runs on. While the process lives nothing changes: the kill
+ends as `killed`, `gone`, `timed out` or `failed` and settles the call as
+above, and `disconnect()` ends a kill that is out as `failed`.
 
 `onStep` is called with `kill` as the kill starts, and `onTiming` reports
 the step `kill` with a field `kill`, a `KillResult`: `killed` (the server
@@ -881,14 +904,20 @@ as `false`. Any other value that is not a boolean rejects with the
 false`, before any node, and for `withConnection()` with `withConnection:
 options.killOnAbort must be a boolean`. `getConnection()` does not take
 it, and `multiStatementQuery()` leaves it out: it takes no signal.
+A `killTimeout` other than an integer from 1 to 10000, `undefined` or
+`null` rejects with the `TypeError` `query: options.killTimeout must be an
+integer from 1 to 10000`, `withConnection: ...` for `withConnection()`,
+and `sent: false`, before any node. It is checked without `killOnAbort`
+too, so a typo shows at once.
 
 For `withConnection()` the kill goes when the signal aborts while a
 statement of `fn` or the session probe of `askSession()` is out on the
 lent connection, see [`withConnection()`](#withconnection). The
 statements out reject with the reason at once, as without the option.
 Only the promise of the call waits for the kill, with the same bound: the
-`timeout` of the call, at most 10 s. With nothing out, such as `fn`
-between two statements or before it got the connection, no kill is sent.
+`killTimeout` of the call, else its `timeout`, at most 10 s. With nothing
+out, such as `fn` between two statements or before it got the connection,
+no kill is sent.
 `withConnection()` has no `onStep` and no `onTiming`: the `info` line of
 the pool tells the result, and `kill` of `ILentOutcome` holds it for the
 cluster, which reads nothing of it yet.
@@ -1091,7 +1120,8 @@ The method has a node loop of its own. `query()` is untouched: the two share
 1. **Refusals before any node**, each with `sent: false` and one failed
    `query.duration` record: `fn` that is no function, a `signal` that is no
    signal (`_isAbortSignal`), a negative `timeout`, a `killOnAbort` that is
-   no boolean and not `null` (#219). An aborted signal rejects with its
+   no boolean and not `null` (#219), a `killTimeout` that is no integer from
+   1 to 10000 and not `null`. An aborted signal rejects with its
    reason. `maxRetry` defaults to `_errorRetryCount`.
 2. **Service and nodes**, as steps 3 to 5 of `query()`: the lookup of a
    `serviceName`, `_getActivePools(serviceId)`, `_maxRetryCount`. No Redis at
