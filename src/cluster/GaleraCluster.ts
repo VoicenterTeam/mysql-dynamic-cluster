@@ -966,9 +966,11 @@ export class GaleraCluster {
             text = 'a value that is not text';
         }
         const call = option === 'onKill' ? 'withConnection' : 'a query';
+        const keeps = option === 'onKill' ? 'the call still rejects with the reason of the signal'
+            : 'the call keeps its result';
         // the logger catches what the logger of the app throws
-        logger.warn(option + " of " + call + " threw or rejected, the call keeps its result: " +
-            text, { nodeId });
+        logger.warn(option + " of " + call + " threw or rejected, " + keeps + ": " + text,
+            { nodeId });
     }
 
     /**

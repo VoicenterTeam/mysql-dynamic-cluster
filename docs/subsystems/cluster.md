@@ -943,8 +943,9 @@ before the call records and rejects with the reason. With no kill sent,
 counts as a kill that was tried. As `_tellTiming()` does for `onTiming`,
 a throw in `onKill`, or the rejection of a promise it returns, is logged
 once by `_optionFailed()` at `warn`: `onKill of withConnection threw or
-rejected, the call keeps its result: ...`, and the call still rejects with
-the reason as it is. Nothing is written on the reason. Any value of
+rejected, the call still rejects with the reason of the signal: ...`, and
+the call does reject with the reason as it is. Nothing is written on the
+reason. Any value of
 `onKill` other than a function, `undefined` or `null` rejects with the
 `TypeError` `withConnection: options.onKill must be a function` and `sent:
 false`, before any node.

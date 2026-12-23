@@ -656,11 +656,11 @@ failed, or ran out of its bound: `killTimeout` when set, else the `timeout` of t
 most 10 s. A `disconnect()` ends a kill that is out as `failed`. A kill that is out does not
 keep the process alive. When nothing else does, the process may exit with the kill out, and
 then nothing settles: the kill has no result, no `info` line is logged, `onKill` is not
-called, and the call neither resolves nor rejects. The statement may then run on. While the process lives nothing changes.
-When nothing of `fn` is out at the abort, such as between two awaited statements, no kill is
-sent and the call rejects at once. There is no `onStep` or `onTiming`: the pool logs the result
-of the kill in one `info` line. A write of `fn` may still have run, and a statement
-that had finished stays done.
+called, and the call neither resolves nor rejects. The statement may then run on. While the
+process lives nothing changes. When nothing of `fn` is out at the abort, such as between two
+awaited statements, no kill is sent and the call rejects at once. There is no `onStep` or
+`onTiming`: the pool logs the result of the kill in one `info` line. A write of `fn` may still
+have run, and a statement that had finished stays done.
 
 `onKill` tells the app how the kill ended, as the `info` line does: it is called once with
 `killed`, `gone`, `timed out` or `failed` and the node id, before the call rejects. A caller

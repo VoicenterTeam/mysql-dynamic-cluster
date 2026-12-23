@@ -155,6 +155,11 @@ const until = async (done: () => boolean, what: string): Promise<void> => {
     if (!done()) throw new Error('gave up waiting for ' + what);
 };
 
+// Two turns of the event loop. Node reports a rejection left unhandled before they end: Jest
+// then fails the test that runs, and a listener of the test hears it where Jest does not
+const twoTurns = () => new Promise(resolve => setImmediate(resolve))
+    .then(() => new Promise(resolve => setImmediate(resolve)));
+
 const clusters: any[] = [];
 afterEach(() => clusters.splice(0).forEach(cluster => cluster.disconnect()));
 
@@ -517,7 +522,8 @@ describe('onKill of withConnection()', () => {
     const warnings = (warn: jest.SpyInstance) => warn.mock.calls
         .map(([message]: unknown[]) => String(message))
         .filter((message: string) => message.includes('onKill'));
-    const THREW = 'onKill of withConnection threw or rejected, the call keeps its result: ';
+    const THREW = 'onKill of withConnection threw or rejected, the call still rejects with the ' +
+        'reason of the signal: ';
 
     it('is called once with killed and the node, before the call rejects', async () => {
         const node = await listen();
@@ -634,6 +640,57 @@ describe('onKill of withConnection()', () => {
             expect(warnings(warn)[0]).toContain(THREW + 'onKill broke');
         });
 
+    it.each([
+        ['an async function that throws', async () => { throw new Error('onKill broke'); }],
+        ['a function that returns a rejected promise',
+            () => Promise.reject(new Error('onKill broke'))]
+    ])('that is %s leaves no unhandled rejection, and one warn line names it',
+        async (_name, body) => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const warn = jest.spyOn(cluster._context.logger, 'warn');
+            const unhandled = jest.fn();
+            process.on('unhandledRejection', unhandled);
+            try {
+                const { error, reason } = await abortedCall(node, cluster,
+                    { killOnAbort: true, onKill: jest.fn(body) });
+                await twoTurns();
+
+                expect(error).toBe(reason);
+                expect(unhandled).not.toHaveBeenCalled();
+                expect(warnings(warn)).toEqual([THREW + 'onKill broke']);
+            } finally {
+                process.off('unhandledRejection', unhandled);
+            }
+        });
+
+    // what cannot be made text is named so: the warn line is still text
+    it.each([
+        ['throws a Symbol', () => { throw Symbol('onKill broke'); }, 'Symbol(onKill broke)'],
+        ['throws an object whose message getter throws', () => {
+            throw { get message(): string { throw new Error('no message'); } };
+        }, 'a value that is not text'],
+        ['throws an object whose toString throws', () => {
+            throw { toString: () => { throw new Error('no text'); } };
+        }, 'a value that is not text']
+    ])('that %s: the call still rejects with the reason, and one warn line names it',
+        async (_name, body, told) => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const warn = jest.spyOn(cluster._context.logger, 'warn');
+            const onKill = jest.fn(body);
+
+            const { error, reason } =
+                await abortedCall(node, cluster, { killOnAbort: true, onKill });
+
+            expect(error).toBe(reason);
+            expect(Object.keys(reason)).toEqual([]);
+            expect(onKill).toHaveBeenCalledTimes(1);
+            expect(warn.mock.calls.map(([message]: unknown[]) => message)
+                .filter(message => String(message).includes('onKill')))
+                .toEqual([THREW + told]);
+        });
+
     it.each([['a string', 'yes'], ['a number', 1], ['true', true], ['an object', {}]])(
         'refuses %s before any node', async (_name, onKill) => {
             const node = await listen();
@@ -742,7 +799,16 @@ describe('killTimeout of withConnection() as a function', () => {
         ['returns 20000', () => 20000, 'returned 20000,'],
         ['returns 1.5', () => 1.5, 'returned 1.5,'],
         ['returns NaN', () => NaN, 'returned NaN,'],
-        ['returns a string', () => '500', 'returned "500",']
+        ['returns a string', () => '500', 'returned "500",'],
+        // what cannot be made text is named so: the warn line is still text
+        ['throws a Symbol', () => { throw Symbol('no time left'); }, 'threw: Symbol(no time left)'],
+        ['throws an object whose message getter throws', () => {
+            throw { get message(): string { throw new Error('no message'); } };
+        }, 'threw a value that is not text'],
+        ['returns an object whose toString throws',
+            () => ({ toString: () => { throw new Error('no text'); } }),
+            'returned a value that is not text'],
+        ['returns a Symbol', () => Symbol('ms'), 'returned Symbol(ms),']
     ])('that %s gives the kill the bound of the timeout, with one warn line',
         async (_name, killTimeout, told) => {
             const node = await listen();
@@ -756,11 +822,42 @@ describe('killTimeout of withConnection() as a function', () => {
 
             expect(error).toBe(reason);
             expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 400);
+            const warned = warn.mock.calls.map(([message]: unknown[]) => message)
+                .filter(message => String(message).includes('killTimeout'));
+            expect(warned).toHaveLength(1);
+            expect(typeof warned[0]).toBe('string');
+            expect(warned[0]).toContain(told);
+        });
+
+    it.each([
+        ['an async function that throws', async () => { throw new Error('no time left'); }],
+        ['a function that returns a rejected promise',
+            () => Promise.reject(new Error('no time left'))]
+    ])('that is %s gives the kill the bound of the timeout, with one warn line, and leaves no ' +
+        'unhandled rejection', async (_name, killTimeout) => {
+        const node = await listen();
+        const cluster = await connectCluster(node);
+        const killQuery = jest.spyOn(cluster.pools[0], '_killQuery')
+            .mockResolvedValue('timed out' as never);
+        const warn = jest.spyOn(cluster._context.logger, 'warn');
+        const unhandled = jest.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+            const { error, reason } = await abortedCall(node, cluster,
+                { killOnAbort: true, timeout: 400, killTimeout });
+            await twoTurns();
+
+            expect(error).toBe(reason);
+            expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 400);
+            expect(unhandled).not.toHaveBeenCalled();
             const warned = warn.mock.calls.map(([message]: unknown[]) => String(message))
                 .filter((message: string) => message.includes('killTimeout'));
             expect(warned).toHaveLength(1);
-            expect(warned[0]).toContain(told);
-        });
+            expect(warned[0]).toContain('returned [object Promise], not an integer');
+        } finally {
+            process.off('unhandledRejection', unhandled);
+        }
+    });
 
     it('never gives the kill more than 10 s: a function that returns 60000', async () => {
         const node = await listen();
