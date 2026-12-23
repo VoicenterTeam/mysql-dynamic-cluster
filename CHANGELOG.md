@@ -33,8 +33,8 @@
   value, one with `toSqlString()`, whose text forms `/*` with the text beside its `?`, such as
   `*2` in `SELECT 1/?`, throws "argument sql has a placeholder at position N whose value
   forms /* or -- ...". `query()` rejects with that `TypeError` as it is, with no `code`,
-  `sent` or `nodeId`, and asks no node. Before, the text went to the node, which answered
-  with a syntax error, 1064, and `sent: true`.
+  `sent` or `nodeId`, and asks no node. Before, the text went to the node, which usually
+  answered with a syntax error, 1064, and `sent: true`.
 - **`execute()` with more values than its statement has `?` now rejects.** mysql2 3.25
   refuses it after the prepare, before the execute is sent, with a `RangeError` "Too many
   bind parameters: expected at most N, received M" and no `code`. The rejection has
