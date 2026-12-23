@@ -321,6 +321,24 @@ describe('killOnAbort of withConnection()', () => {
 
     // The bound the kill gets, not a wait of 10 s: the row above shows that a bound ends a kill
     // with no answer
+    // A pool called directly skips the check of the cluster: the pool caps the bound itself
+    it('caps a killTimeout above 10 s that reached the pool without the check of the cluster',
+        async () => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const pool = cluster.pools[0];
+            const lend = pool.withConnection.bind(pool);
+            jest.spyOn(pool, 'withConnection').mockImplementation(
+                (fn: any, options: any, outcome: any, format: any) =>
+                    lend(fn, { ...options, killTimeout: 60000 }, outcome, format));
+            const killQuery = jest.spyOn(pool, '_killQuery')
+                .mockResolvedValue('timed out' as never);
+
+            await abortedCall(node, cluster, { killOnAbort: true, timeout: 0 });
+
+            expect(killQuery).toHaveBeenCalledWith(node.silentThread(), 10000);
+        });
+
     it('gives the kill 10 s at most, also for a call with a longer timeout', async () => {
         const node = await listen();
         const cluster = await connectCluster(node);

@@ -454,6 +454,24 @@ describe('killTimeout', () => {
             expect(killQuery).toHaveBeenCalledWith(node.statementThread(), bound);
         });
 
+    // A pool called directly skips the check of the cluster: the pool caps the bound itself
+    it('caps a killTimeout above 10 s that reached the pool without the check of the cluster',
+        async () => {
+            const node = await listen();
+            const cluster = await connectCluster(node);
+            const pool = cluster.pools[0];
+            const query = pool.query.bind(pool);
+            jest.spyOn(pool, 'query').mockImplementation(
+                (sql: any, options: any, outcome: any, call: any) =>
+                    query(sql, { ...options, killTimeout: 60000 }, outcome, call));
+            const killQuery = jest.spyOn(pool, '_killQuery')
+                .mockResolvedValue('timed out' as never);
+
+            await abortedCall(node, cluster, { killOnAbort: true, timeout: 0 });
+
+            expect(killQuery).toHaveBeenCalledWith(node.statementThread(), 10000);
+        });
+
     it('ends the call at the killTimeout when the KILL gets no answer: timed out', async () => {
         const node = await listen();
         const cluster = await connectCluster(node);

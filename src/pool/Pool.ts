@@ -576,8 +576,9 @@ export class Pool {
                 if (typeof thread !== 'number') return abort(reason);
                 timing.step = 'kill';
                 timing.enter?.('kill');
-                const bound = queryOptions.killTimeout ?? Math.min(
-                    Pool._withinTimer(queryOptions.timeout) || KILL_BOUND, KILL_BOUND);
+                // capped here too: a caller of the pool skips the check of the cluster
+                const bound = Math.min(queryOptions.killTimeout ??
+                    (Pool._withinTimer(queryOptions.timeout) || KILL_BOUND), KILL_BOUND);
                 this._killQuery(thread, bound).then(result => {
                     timing.kill = result;
                     abort(reason);
@@ -1342,8 +1343,9 @@ export class Pool {
                     }
                     // the statements out rejected at once: only the call waits for the kill
                     timing.step = 'kill';
+                    // capped here too: a caller of the pool skips the check of the cluster
                     const bound =
-                        options.killTimeout ?? Math.min(timeout || KILL_BOUND, KILL_BOUND);
+                        Math.min(options.killTimeout ?? (timeout || KILL_BOUND), KILL_BOUND);
                     this._killQuery(thread, bound)
                         .then(result => {
                             outcome.kill = result;
