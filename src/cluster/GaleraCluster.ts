@@ -5,7 +5,7 @@
 import { IUserSettings } from "../types/SettingsInterfaces";
 import {
     IAttemptTiming, IQueryOptions, IQueryOutcome, IQueryTiming, QueryValues, ClusterEvent,
-    QueryResult, QueryStep, ILentConnection, ILentOutcome, IWithConnectionOptions
+    QueryResult, QueryStep, ILentConnection, ILentOutcome, IWithConnectionOptions, KillResult
 } from '../types/PoolInterfaces'
 import Logger from "../utils/Logger";
 import { ILogger } from "../types/LoggerInterfaces";
@@ -582,12 +582,13 @@ export class GaleraCluster {
             record(undefined, error);
             throw error;
         }
-        // null stands for none, as undefined does. Checked without killOnAbort too
+        // null stands for none, as undefined does. Checked without killOnAbort too. A function
+        // is called by the pool, only when a kill is sent
         const killTimeout = queryOptions.killTimeout ?? undefined;
-        if (killTimeout !== undefined && !(Number.isInteger(killTimeout) && killTimeout >= 1
-            && killTimeout <= KILL_BOUND)) {
-            const error = new TypeError(
-                `query: options.killTimeout must be an integer from 1 to ${KILL_BOUND}`);
+        if (killTimeout !== undefined && typeof killTimeout !== 'function'
+            && !(Number.isInteger(killTimeout) && killTimeout >= 1 && killTimeout <= KILL_BOUND)) {
+            const error = new TypeError(`query: options.killTimeout must be an integer from 1 ` +
+                `to ${KILL_BOUND} or a function`);
             Object.assign(error, { sent: false });
             record(undefined, error);
             throw error;
@@ -916,16 +917,47 @@ export class GaleraCluster {
     }
 
     /**
-     * Log what onTiming or onStep threw, as text. A value that cannot be made text, such as a
-     * Symbol or an object without a prototype, is named so: nothing here may throw
+     * Call the onKill of a withConnection() call whose abort sent a KILL QUERY, once that kill
+     * ended. It never throws: what onKill throws, and the rejection of a promise it returns,
+     * is logged once and changes nothing of the call
+     * @param onKill the option of the call, or nothing
+     * @param result how the kill ended
+     * @param nodeId the node of the kill
+     * @param logger the logger of the cluster
+     * @private
+     */
+    private static _tellKill(
+        onKill: IWithConnectionOptions['onKill'], result: KillResult, nodeId: number,
+        logger: ILogger
+    ): void {
+        if (!onKill) return;
+        let warned = false;
+        const failed = (thrown: unknown) => {
+            if (warned) return;
+            warned = true;
+            GaleraCluster._optionFailed(thrown, nodeId, 'onKill', logger);
+        };
+        try {
+            const returned: any = onKill(result, nodeId);
+            // an async onKill: its rejection is logged, never left unhandled
+            if (typeof returned?.then === 'function') returned.then(undefined, failed);
+        } catch (thrown) {
+            failed(thrown);
+        }
+    }
+
+    /**
+     * Log what onTiming, onStep or onKill threw, as text. A value that cannot be made text,
+     * such as a Symbol or an object without a prototype, is named so: nothing here may throw
      * @param thrown what the option threw, or what the promise it returned rejected with
-     * @param nodeId the node of the last attempt, or of the step onStep was told
+     * @param nodeId the node of the last attempt, of the step onStep was told, or of the kill
      * @param option the name of the option
      * @param logger the logger of the cluster
      * @private
      */
     private static _optionFailed(
-        thrown: unknown, nodeId: number, option: 'onTiming' | 'onStep', logger: ILogger
+        thrown: unknown, nodeId: number, option: 'onTiming' | 'onStep' | 'onKill',
+        logger: ILogger
     ): void {
         let text: string;
         try {
@@ -933,9 +965,10 @@ export class GaleraCluster {
         } catch {
             text = 'a value that is not text';
         }
+        const call = option === 'onKill' ? 'withConnection' : 'a query';
         // the logger catches what the logger of the app throws
-        logger.warn(option + " of a query threw or rejected, the call keeps its result: " + text,
-            { nodeId });
+        logger.warn(option + " of " + call + " threw or rejected, the call keeps its result: " +
+            text, { nodeId });
     }
 
     /**
@@ -1424,7 +1457,7 @@ export class GaleraCluster {
      * @param fn gets the connection, see ILentConnection. The call settles with what it
      * settles with
      * @param options signal, retryNotReady, maxRetry, timeout per statement, database, the
-     * service, killOnAbort and killTimeout, see IWithConnectionOptions
+     * service, killOnAbort, killTimeout and onKill, see IWithConnectionOptions
      */
     public async withConnection<T>(
         fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
@@ -1467,12 +1500,18 @@ export class GaleraCluster {
         if (killOnAbort !== undefined && typeof killOnAbort !== 'boolean') {
             refuse(new TypeError("withConnection: options.killOnAbort must be a boolean"));
         }
-        // null stands for none, as undefined does. Checked without killOnAbort too
+        // null stands for none, as undefined does. Checked without killOnAbort too. A function
+        // is called by the pool, only when a kill is sent
         const killTimeout = options.killTimeout ?? undefined;
-        if (killTimeout !== undefined && !(Number.isInteger(killTimeout) && killTimeout >= 1
-            && killTimeout <= KILL_BOUND)) {
-            refuse(new TypeError(
-                `withConnection: options.killTimeout must be an integer from 1 to ${KILL_BOUND}`));
+        if (killTimeout !== undefined && typeof killTimeout !== 'function'
+            && !(Number.isInteger(killTimeout) && killTimeout >= 1 && killTimeout <= KILL_BOUND)) {
+            refuse(new TypeError(`withConnection: options.killTimeout must be an integer from 1 ` +
+                `to ${KILL_BOUND} or a function`));
+        }
+        // null stands for no onKill, as undefined does
+        const onKill = options.onKill ?? undefined;
+        if (onKill !== undefined && typeof onKill !== 'function') {
+            refuse(new TypeError("withConnection: options.onKill must be a function"));
         }
         const stopIfAborted = () => {
             if (!signal?.aborted) return;
@@ -1529,6 +1568,10 @@ export class GaleraCluster {
                 if (outcome.aborted) {
                     aborted = { reason: e };
                     this._logger.debug(`withConnection in pool ${pool.name} was aborted`);
+                    // the kill of killOnAbort ended: before the call rejects with the reason
+                    if (outcome.kill !== undefined) {
+                        GaleraCluster._tellKill(onKill, outcome.kill, pool.id, this._logger);
+                    }
                 } else if (outcome.own) {
                     own = true;
                     errors.push({ nodeId: pool.id, error: e });

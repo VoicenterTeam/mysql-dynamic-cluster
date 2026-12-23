@@ -237,8 +237,8 @@ Signature:
 - `killOnAbort` gets no default. `null` counts as `false`. It is checked
   right after `onStep`: see [The `killOnAbort` option](#the-killonabort-option).
 - `killTimeout` gets no default. `null` counts as left out. It is checked
-  right after `killOnAbort`, also without it: see
-  [The `killOnAbort` option](#the-killonabort-option).
+  right after `killOnAbort`, also without it. A function is taken as it is,
+  not called: see [The `killOnAbort` option](#the-killonabort-option).
 
 ### 2. Metrics
 
@@ -861,6 +861,19 @@ the `timeout`. A call with `timeout: 0` can keep a kill that hangs to a
 short bound this way. It is used only when a kill is sent, so it does
 nothing without `killOnAbort` or a `signal`.
 
+Since 4.6.0-rc.1 `killTimeout` may be a function. `Pool._killBound()` calls
+it once, with no argument, right before `_killQuery()`, inside the abort
+of the signal, so it can return the time the call has left then. An
+integer from 1 to 10000 is the bound. When it throws or returns anything
+else, such as 0, 20000, 1.5, `NaN` or a string, the kill gets the bound of
+the `timeout`, `Math.min(timeout || 10000, 10000)`, and the pool logs one
+`warn` line: `Pool <name>: killTimeout of an aborted call returned 20000,
+not an integer from 1 to 10000. The kill gets <bound> ms`, or `... threw:
+<message>. ...`. A promise it returns is not awaited: it is anything else,
+and its rejection is not left unhandled. The cap of 10 s holds for every
+bound, also one that reached the pool without the check of the cluster. It
+is not called when no kill is sent.
+
 A kill that is out does not keep the Node process alive. The timer of its
 bound, the socket of its connection and the timer mysql2 starts for the
 login are unref'd. That matters only when nothing else keeps Node alive:
@@ -904,10 +917,11 @@ as `false`. Any other value that is not a boolean rejects with the
 false`, before any node, and for `withConnection()` with `withConnection:
 options.killOnAbort must be a boolean`. `getConnection()` does not take
 it, and `multiStatementQuery()` leaves it out: it takes no signal.
-A `killTimeout` other than an integer from 1 to 10000, `undefined` or
-`null` rejects with the `TypeError` `query: options.killTimeout must be an
-integer from 1 to 10000`, `withConnection: ...` for `withConnection()`,
-and `sent: false`, before any node. It is checked without `killOnAbort`
+A `killTimeout` other than an integer from 1 to 10000, a function,
+`undefined` or `null` rejects with the `TypeError` `query:
+options.killTimeout must be an integer from 1 to 10000 or a function`,
+`withConnection: ...` for `withConnection()`, and `sent: false`, before
+any node. It is checked without `killOnAbort`
 too, so a typo shows at once.
 
 For `withConnection()` the kill goes when the signal aborts while a
@@ -920,7 +934,20 @@ out, such as `fn` between two statements or before it got the connection,
 no kill is sent.
 `withConnection()` has no `onStep` and no `onTiming`: the `info` line of
 the pool tells the result, and `kill` of `ILentOutcome` holds it for the
-cluster, which reads nothing of it yet.
+cluster. Since 4.6.0-rc.1 the cluster hands it to the `onKill` option of
+the call: when the attempt rejects with `outcome.aborted` and
+`outcome.kill` set, `_tellKill()` calls `onKill(result, nodeId)` once,
+before the call records and rejects with the reason. With no kill sent,
+`outcome.kill` is not set and `onKill` is not called. An abort after a
+`disconnect()` gets `failed` from `_killQuery()` with no login, and that
+counts as a kill that was tried. As `_tellTiming()` does for `onTiming`,
+a throw in `onKill`, or the rejection of a promise it returns, is logged
+once by `_optionFailed()` at `warn`: `onKill of withConnection threw or
+rejected, the call keeps its result: ...`, and the call still rejects with
+the reason as it is. Nothing is written on the reason. Any value of
+`onKill` other than a function, `undefined` or `null` rejects with the
+`TypeError` `withConnection: options.onKill must be a function` and `sent:
+false`, before any node.
 
 ### `execute()` and bound values
 
@@ -1121,7 +1148,8 @@ The method has a node loop of its own. `query()` is untouched: the two share
    `query.duration` record: `fn` that is no function, a `signal` that is no
    signal (`_isAbortSignal`), a negative `timeout`, a `killOnAbort` that is
    no boolean and not `null` (#219), a `killTimeout` that is no integer from
-   1 to 10000 and not `null`. An aborted signal rejects with its
+   1 to 10000, no function and not `null`, an `onKill` that is no function
+   and not `null`. An aborted signal rejects with its
    reason. `maxRetry` defaults to `_errorRetryCount`.
 2. **Service and nodes**, as steps 3 to 5 of `query()`: the lookup of a
    `serviceName`, `_getActivePools(serviceId)`, `_maxRetryCount`. No Redis at
@@ -1144,7 +1172,9 @@ The method has a node loop of its own. `query()` is untouched: the two share
 5. **Success.** The pin update of `_queryRequest`, written again here. A
    failed update is one `warn` line, and the call keeps its result. Then one
    `query.duration` record with source `pool`, and the value of `fn`.
-6. **Failure.** An abort rejects with the reason as it is. Else the error of
+6. **Failure.** An abort rejects with the reason as it is, after `onKill`
+   when the attempt sent a kill, see
+   [The `killOnAbort` option](#the-killonabort-option). Else the error of
    the node tried last, with `nodeErrors` through `_listEarlier`, unless
    `outcome.own` says `fn` rejected with an error of its own: that one goes
    back untouched, with no `nodeId` and no lists. One `query.duration` record
@@ -1231,7 +1261,8 @@ itself at `debug`.
   throw inside the socket handler of mysql2. No `realFailure()`. With
   `killOnAbort` and something in `out`, a statement or the probe, the
   `threadId` of the connection is read before the drop. After the drop
-  `_killQuery(thread, bound)` runs with the bound of `query()`, the step
+  `_killQuery(thread, bound)` runs with the bound `_killBound()` gives, as
+  for `query()`, the step
   becomes `kill`, and the attempt records and rejects with the reason once
   the kill is over, with its result in `outcome.kill` (#219).
 - **`fn` settles.** The connection closes, and every later call rejects with

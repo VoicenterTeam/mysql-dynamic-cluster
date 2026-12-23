@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`onKill` option of `withConnection()`.** With `killOnAbort`, it is called once when the
+  kill sent for the call ended, with its `KillResult` (`killed`, `gone`, `timed out` or
+  `failed`) and the node id, before the call rejects with the reason of the signal. It is not
+  called when no kill was sent. A throw in it, or the rejection of a promise it returns, is
+  logged in one `warn` line and changes nothing. Any other value than a function, `null` or
+  `undefined` rejects with the `TypeError` `withConnection: options.onKill must be a
+  function` and `sent: false`, before any node.
+- **`killTimeout` as a function**, for `query()`, `execute()` and `withConnection()`. It is
+  called once, with no argument, as the kill is about to be sent, so it can return the time
+  the call has left then. An integer from 1 to 10000 is the bound of the kill. When it
+  throws or returns anything else, the kill gets the bound of the `timeout` of the call, at
+  most 10 s, and the pool logs one `warn` line. It is not called when no kill is sent. The
+  `TypeError` for a bad `killTimeout` now reads `... must be an integer from 1 to 10000 or a
+  function`.
+
 ## 4.5.0 (2026-12-23)
 
 The same code as 4.5.0-rc.3, which vc-dal tested with its whole test suite, its MySQL

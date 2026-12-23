@@ -78,8 +78,11 @@ export interface IQueryOptions {
     killOnAbort?: boolean,
     // The ms the KILL QUERY of killOnAbort may take, its login included, in place of the
     // timeout of the call. An integer from 1 to 10000. Used only when a kill is sent. null
-    // counts as left out. A kill that is out keeps no process alive
-    killTimeout?: number
+    // counts as left out. A kill that is out keeps no process alive. Or a function, called
+    // with no argument once as the kill is about to be sent: what it returns is the bound when
+    // it is an integer from 1 to 10000. When it throws or returns anything else, the kill gets
+    // the bound of the timeout, and the pool logs one warn line
+    killTimeout?: number | (() => number)
 }
 
 // Where an attempt of a query ended: waiting for a connection of the pool, in mysql2's queue
@@ -174,8 +177,14 @@ export interface IWithConnectionOptions {
     // statements out reject at once. No kill when nothing is out. Without it the server runs
     // the statement on
     killOnAbort?: boolean,
-    // The ms the KILL QUERY of killOnAbort may take, as for query()
-    killTimeout?: number,
+    // The ms the KILL QUERY of killOnAbort may take, or a function that returns them, as for
+    // query()
+    killTimeout?: number | (() => number),
+    // Called once when a KILL QUERY of killOnAbort sent for the call ended, with how it ended
+    // and the node, before the call rejects with the reason of the signal. Not called when no
+    // kill was sent. A throw in it, and the rejection of a promise it returns, is logged and
+    // changes nothing
+    onKill?: (result: KillResult, nodeId: number) => void,
     // the database the connection is on when fn gets it. Default the one of the pool
     database?: string,
     // pin the call to a node through cluster hashing, as for query()

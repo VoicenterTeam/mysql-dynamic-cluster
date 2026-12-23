@@ -263,7 +263,9 @@ export const lentTypes: [
     Same<IWithConnectionOptions, {
         signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
         database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean;
-        killTimeout?: number
+        // killTimeout as a function and onKill came with 4.6.0-rc.1
+        killTimeout?: number | (() => number);
+        onKill?: (result: 'killed' | 'gone' | 'timed out' | 'failed', nodeId: number) => void
     }>,
     Same<ILentConnection['nodeId'], number>,
     Same<Cluster['withConnection'], <T>(

@@ -576,9 +576,8 @@ export class Pool {
                 if (typeof thread !== 'number') return abort(reason);
                 timing.step = 'kill';
                 timing.enter?.('kill');
-                // capped here too: a caller of the pool skips the check of the cluster
-                const bound = Math.min(queryOptions.killTimeout ??
-                    (Pool._withinTimer(queryOptions.timeout) || KILL_BOUND), KILL_BOUND);
+                const bound = this._killBound(
+                    queryOptions.killTimeout, Pool._withinTimer(queryOptions.timeout));
                 this._killQuery(thread, bound).then(result => {
                     timing.kill = result;
                     abort(reason);
@@ -733,6 +732,48 @@ export class Pool {
                 finish('failed');
             }
         });
+    }
+
+    /**
+     * The bound of the KILL QUERY of killOnAbort for a call (#219): its killTimeout, else its
+     * timeout, else KILL_BOUND, and at most KILL_BOUND, also for a caller of the pool that
+     * skips the check of the cluster. A killTimeout function is called here, as the kill is
+     * about to be sent. When it throws or returns anything but an integer from 1 to KILL_BOUND,
+     * the kill gets the bound of the timeout, with one warn line. Never throws
+     * @param killTimeout the option of the call
+     * @param timeout the timeout of the call, within the timer, 0 or undefined for none
+     * @private
+     */
+    private _killBound(killTimeout: IQueryOptions['killTimeout'], timeout: number): number {
+        const fallback = Math.min(timeout || KILL_BOUND, KILL_BOUND);
+        if (typeof killTimeout !== 'function') return Math.min(killTimeout ?? fallback, KILL_BOUND);
+        let returned: unknown;
+        let threw = false;
+        try {
+            returned = killTimeout();
+            // an async function: the rejection of its promise is not left unhandled
+            const then = (returned as any)?.then;
+            if (typeof then === 'function') then.call(returned, undefined, () => undefined);
+        } catch (thrown) {
+            threw = true;
+            returned = thrown;
+        }
+        if (!threw && typeof returned === 'number' && Number.isInteger(returned) && returned >= 1
+            && returned <= KILL_BOUND) {
+            return returned;
+        }
+        let told: string;
+        try {
+            told = threw ? "threw: " + String((returned as any)?.message || returned)
+                : "returned " + (typeof returned === 'string' ? JSON.stringify(returned)
+                    : String(returned)) + ", not an integer from 1 to " + KILL_BOUND;
+        } catch {
+            told = (threw ? "threw" : "returned") + " a value that is not text";
+        }
+        this._logger.warn("Pool " + this.name + ": killTimeout of an aborted call " + told +
+            ". The kill gets " + fallback + " ms",
+            { pool: this.name, nodeId: this.id, bound: fallback });
+        return fallback;
     }
 
     /**
@@ -1343,9 +1384,7 @@ export class Pool {
                     }
                     // the statements out rejected at once: only the call waits for the kill
                     timing.step = 'kill';
-                    // capped here too: a caller of the pool skips the check of the cluster
-                    const bound =
-                        Math.min(options.killTimeout ?? (timeout || KILL_BOUND), KILL_BOUND);
+                    const bound = this._killBound(options.killTimeout, timeout);
                     this._killQuery(thread, bound)
                         .then(result => {
                             outcome.kill = result;
