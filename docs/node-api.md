@@ -480,8 +480,8 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `timeout` | `queryTimeout` | The time limit of each statement of `fn`, in ms, of the `USE` before `fn`, and of the probe a `conn.query()` with values in its text may send first. Not of the whole call. `0` means none. |
 | `database` | the one of the pool | The database the connection is on when `fn` gets it. With none here and none for the pool no `USE` is sent: `fn` gets the connection on the database an earlier caller left it on, or on none (#186). Pass `database` there, or write `schema.table`. |
 | `serviceId`, `serviceName` | none | The service, as for `query()`: its pinned node is tried first, and the node `fn` ran on is pinned when the call resolved. |
-| `killOnAbort` | `false` | With a `signal` only. An abort while a statement of `fn` is out also stops it on the server, see [The signal](#the-signal-of-withconnection). `null` counts as `false`. Since #219. |
-| `killTimeout` | the `timeout`, at most 10000 | The ms the kill of `killOnAbort` may take, its login included. An integer from 1 to 10000, both ends valid. It replaces the bound that comes from `timeout`, so a call with `timeout: 0` can keep a kill that hangs short. Used only when a kill is sent. `null` counts as left out. Since 4.5.0-rc.3. |
+| `killOnAbort` | `false` | With a `signal` only. An abort while a statement of `fn` is out also stops it on the server, see [The signal](#the-signal-of-withconnection). `null` counts as `false`. Since 4.5.0 (#219). |
+| `killTimeout` | the `timeout`, at most 10000 | The ms the kill of `killOnAbort` may take, its login included. An integer from 1 to 10000, both ends valid. It replaces the bound that comes from `timeout`, so a call with `timeout: 0` can keep a kill that hangs short. Used only when a kill is sent. `null` counts as left out. Since 4.5.0. |
 
 There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
 

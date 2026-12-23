@@ -404,7 +404,7 @@ more than put a quoted value in place of each `?` (#121):
     `MDC_UNSAFE_COMMENT_VALUE`, `_escaperRefusal()`. The message is the first one when the
     text reads differently, else the second, and `cause` holds the `TypeError` with the
     position. So a `?` whose value has a `*/` in a bare `/*! */` or in `/*! 99999 */`, and
-    a `?` right after `/*M!`, are refused, where 4.5.0-rc.1 wrote them. A `:name` there is
+    a `?` right after `/*M!`, are refused, where 4.4 wrote them. A `:name` there is
     written by the package, as before.
 
   MySQL 8.0.42 ended such a comment inside the value in every position of `/*+ */` and in
@@ -712,7 +712,7 @@ The package exports `IQueryTiming` and `QueryStep` as types:
 | `queue` | while it waited for a connection of the pool: in mysql2's queue, or while a new connection opened |
 | `probe` | during the ping of an idle connection |
 | `prepare` | during the reset, the `USE` or the probe before the statement, or with the `MDC_UNSAFE_SQL_MODE` or `MDC_UNSAFE_CHARSET` refusal |
-| `kill` | during the `KILL QUERY` of `killOnAbort`, after an abort at `statement` (#219) |
+| `kill` | during the `KILL QUERY` of `killOnAbort`, after an abort at `statement` (#219, since 4.5.0) |
 | `statement` | after the statement went to the connection. A call that resolved has this step too. When mysql2 throws at the send, before it wrote anything, the attempt keeps the step it had, `prepare` |
 
 The wait for a connection runs from the request to mysql2 until the
@@ -776,7 +776,7 @@ It is called synchronously, from inside the code that enters the step:
 | `probe` | as the borrow starts the probe of an idle connection |
 | `prepare` | as the borrow starts the reset, the `USE` or the probe before the statement. Every attempt that got its connection enters it, also one whose connection needs none of them |
 | `statement` | right after mysql2's `query()` or `execute()` returned: the statement was handed to the connection and counts as sent. When mysql2 throws there, it is not called. A `CLIENT_CHARSET_UNKNOWN` after it still sets `sent` back to `false`, see [step 8](#8-retry-loop) |
-| `kill` | as the `KILL QUERY` of `killOnAbort` starts, after an abort at `statement` (#219) |
+| `kill` | as the `KILL QUERY` of `killOnAbort` starts, after an abort at `statement` (#219, since 4.5.0) |
 
 It is called only when the step or the node differs from its last call in
 the same call. After a failed probe the borrow asks mysql2 again: `queue`
@@ -832,7 +832,7 @@ Used together, `onTiming` is called once with the same values as without
 
 ### The `killOnAbort` option
 
-(#219). Without it, an abort of the `signal` after the statement went to
+Since 4.5.0 (#219). Without it, an abort of the `signal` after the statement went to
 the connection rejects the call at once and destroys its connection, and
 nothing tells the server. MySQL notices a closed connection only when it
 next writes to it, so a write runs to its end and commits, and a long read
