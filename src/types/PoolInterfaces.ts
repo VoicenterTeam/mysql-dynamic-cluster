@@ -185,11 +185,26 @@ export interface IWithConnectionOptions {
     // kill was sent. A throw in it, and the rejection of a promise it returns, is logged and
     // changes nothing
     onKill?: (result: KillResult, nodeId: number) => void,
+    // Called once per move to another node, synchronously, right before that node is asked:
+    // the node the attempt failed on, what it failed with, the node the call moves to, and
+    // IMoveInfo. Not for the first attempt, nor when no other node will be asked. A throw in
+    // it, and the rejection of a promise it returns, is logged and the move goes on. When it
+    // aborts the signal, the next node is not asked
+    onMove?: (from: number, error: unknown, to: number, info: IMoveInfo) => void,
     // the database the connection is on when fn gets it. Default the one of the pool
     database?: string,
     // pin the call to a node through cluster hashing, as for query()
     serviceId?: number,
     serviceName?: string
+}
+
+// What the onMove option of withConnection gets with each move, after the node ids and the error
+export interface IMoveInfo {
+    // the number of the attempt about to start on the next node, counting the attempts that
+    // asked a node: 2 for the first move
+    attempt: number,
+    // fn ran on the node the call leaves. False when the borrow failed before fn
+    fnRan: boolean
 }
 
 // The connection GaleraCluster.withConnection lends to its fn, for the time fn runs. Each

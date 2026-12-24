@@ -947,16 +947,51 @@ export class GaleraCluster {
     }
 
     /**
-     * Log what onTiming, onStep or onKill threw, as text. A value that cannot be made text,
-     * such as a Symbol or an object without a prototype, is named so: nothing here may throw
+     * Call the onMove of a withConnection() call that moves to another node, right before
+     * that node is asked. It never throws: what onMove throws, and the rejection of a promise
+     * it returns, is logged once and the move goes on
+     * @param onMove the option of the call, or nothing
+     * @param left the node the attempt failed on, what it failed with, and whether fn ran
+     * @param to the node the call moves to
+     * @param attempt the number of the attempt about to start on that node
+     * @param logger the logger of the cluster
+     * @private
+     */
+    private static _tellMove(
+        onMove: IWithConnectionOptions['onMove'],
+        left: { nodeId: number, error: unknown, fnRan: boolean }, to: number, attempt: number,
+        logger: ILogger
+    ): void {
+        if (!onMove) return;
+        let warned = false;
+        const failed = (thrown: unknown) => {
+            if (warned) return;
+            warned = true;
+            GaleraCluster._optionFailed(thrown, to, 'onMove', logger);
+        };
+        try {
+            const returned: any = onMove(left.nodeId, left.error, to,
+                { attempt, fnRan: left.fnRan });
+            // an async onMove: its rejection is logged, never left unhandled
+            if (typeof returned?.then === 'function') returned.then(undefined, failed);
+        } catch (thrown) {
+            failed(thrown);
+        }
+    }
+
+    /**
+     * Log what onTiming, onStep, onKill or onMove threw, as text. A value that cannot be made
+     * text, such as a Symbol or an object without a prototype, is named so: nothing here may
+     * throw
      * @param thrown what the option threw, or what the promise it returned rejected with
-     * @param nodeId the node of the last attempt, of the step onStep was told, or of the kill
+     * @param nodeId the node of the last attempt, of the step onStep was told, of the kill, or
+     * the node onMove was told the call moves to
      * @param option the name of the option
      * @param logger the logger of the cluster
      * @private
      */
     private static _optionFailed(
-        thrown: unknown, nodeId: number, option: 'onTiming' | 'onStep' | 'onKill',
+        thrown: unknown, nodeId: number, option: 'onTiming' | 'onStep' | 'onKill' | 'onMove',
         logger: ILogger
     ): void {
         let text: string;
@@ -965,9 +1000,10 @@ export class GaleraCluster {
         } catch {
             text = 'a value that is not text';
         }
-        const call = option === 'onKill' ? 'withConnection' : 'a query';
+        const lent = option === 'onKill' || option === 'onMove';
+        const call = lent ? 'withConnection' : 'a query';
         const keeps = option === 'onKill' ? 'the call still rejects with the reason of the signal'
-            : 'the call keeps its result';
+            : option === 'onMove' ? 'the call moves on' : 'the call keeps its result';
         // the logger catches what the logger of the app throws
         logger.warn(option + " of " + call + " threw or rejected, " + keeps + ": " + text,
             { nodeId });
@@ -1460,7 +1496,7 @@ export class GaleraCluster {
      * @param fn gets the connection, see ILentConnection. The call settles with what it
      * settles with
      * @param options signal, retryNotReady, maxRetry, timeout per statement, database, the
-     * service, killOnAbort, killTimeout and onKill, see IWithConnectionOptions
+     * service, killOnAbort, killTimeout, onKill and onMove, see IWithConnectionOptions
      */
     public async withConnection<T>(
         fn: (conn: ILentConnection) => Promise<T>, options?: IWithConnectionOptions
@@ -1516,6 +1552,11 @@ export class GaleraCluster {
         if (onKill !== undefined && typeof onKill !== 'function') {
             refuse(new TypeError("withConnection: options.onKill must be a function"));
         }
+        // null stands for no onMove, as undefined does
+        const onMove = options.onMove ?? undefined;
+        if (onMove !== undefined && typeof onMove !== 'function') {
+            refuse(new TypeError("withConnection: options.onMove must be a function"));
+        }
         const stopIfAborted = () => {
             if (!signal?.aborted) return;
             const reason = abortReason(signal);
@@ -1554,6 +1595,8 @@ export class GaleraCluster {
         // the call rejects with what fn threw itself: nothing is written on it
         let own = false;
         let tried = 0;
+        // the attempt the loop decided to move on from, for onMove
+        let left: { nodeId: number, error: unknown, fnRan: boolean } | undefined;
         for (let i = 0; i < pools.length && tried < retryCount; i++) {
             const pool = pools[i];
             // as in query(): a retry asks only a node that is still valid (#151)
@@ -1562,6 +1605,13 @@ export class GaleraCluster {
                 continue;
             }
             if (tried > 0) this._logger.debug("Retrying withConnection...");
+            // in the turn of the decision, right before this node is asked
+            if (left) {
+                GaleraCluster._tellMove(onMove, left, pool.id, tried + 1, this._logger);
+                // onMove aborted the signal: no node is asked after that, as for an abort
+                // between two nodes
+                if (signal?.aborted) break;
+            }
             tried++;
             const outcome: ILentOutcome = {};
             let result: T;
@@ -1590,6 +1640,9 @@ export class GaleraCluster {
                 if (outcome.ran && outcome.notReady === undefined) break;
                 const decides = outcome.ran ? outcome.notReady : e;
                 if (!mayTryNextNode(decides, outcome, options)) break;
+                // what the call rejects with should no other node be asked
+                left = { nodeId: pool.id, error: errors[errors.length - 1].error,
+                    fnRan: outcome.ran === true };
                 continue;
             }
             // fn ran on this node: a failure from here on must not run it again

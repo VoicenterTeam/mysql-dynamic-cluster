@@ -428,8 +428,10 @@ interface ILentConnection {
 interface IWithConnectionOptions {
     signal?: AbortSignal; retryNotReady?: boolean; maxRetry?: number; timeout?: number;
     database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean;
-    killTimeout?: number | (() => number); onKill?: (result: KillResult, nodeId: number) => void
+    killTimeout?: number | (() => number); onKill?: (result: KillResult, nodeId: number) => void;
+    onMove?: (from: number, error: unknown, to: number, info: IMoveInfo) => void
 }
+interface IMoveInfo { attempt: number; fnRan: boolean }
 ```
 
 Since 4.3.1-rc.4 (#199). It takes one connection of one node, calls `fn` with it, and gives
@@ -483,6 +485,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `killOnAbort` | `false` | With a `signal` only. An abort while a statement of `fn` is out also stops it on the server, see [The signal](#the-signal-of-withconnection). `null` counts as `false`. Since 4.5.0 (#219). |
 | `killTimeout` | the `timeout`, at most 10000 | The ms the kill of `killOnAbort` may take, its login included. An integer from 1 to 10000, both ends valid. It replaces the bound that comes from `timeout`, so a call with `timeout: 0` can keep a kill that hangs short. Used only when a kill is sent. `null` counts as left out. Since 4.5.0. Or a function, called once with no argument as the kill is about to be sent, so it can return the time the call has left then. An integer from 1 to 10000 is the bound. When it throws or returns anything else, the kill gets the bound of `timeout`, at most 10000, and the pool logs one `warn` line. Not called when no kill is sent. The function since 4.6.0. |
 | `onKill` | none | Called once when the kill of `killOnAbort` ended, with its `KillResult` and the node id, before the call rejects, see [The signal](#the-signal-of-withconnection). `null` counts as none. Since 4.6.0. |
+| `onMove` | none | Called once per move to another node, right before that node is asked, with the node left, its error, the next node and `{ attempt, fnRan }`, see [Which node](#which-node-of-withconnection). `null` counts as none. Since 4.7.0-rc.1. |
 
 There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
 
@@ -538,6 +541,37 @@ When the moves run out, the call rejects with the error of the node tried last, 
 `nodeErrors`, as `query()` does, see [subsystems/cluster.md](subsystems/cluster.md#9-aggregated-failure--stale-while-down).
 `fn` runs at most once per node.
 
+A moved `fn` runs on a fresh connection of another node, one the pool of that node lends.
+It has none of the session state of the first connection: no user variables, temporary
+tables, prepared statements, locks, open transaction or session variables of it. The MySQL
+manual says the same of a reconnect. `fn` starts from the top, so it sets again what it
+needs.
+
+`onMove(from, error, to, info)` tells the app of each move, since 4.7.0-rc.1. The loop
+calls it once per move, synchronously, after it decided to move and picked the next node it
+will really ask, past the nodes no longer valid. That is right before the borrow asks that
+node for a connection: nothing of the next attempt has reached it yet.
+
+- `from`, the id of the node the attempt failed on.
+- `error`, what that attempt failed with: the value the call would reject with, had it
+  stopped there. For a moved `fn`, the 1047 or the `CLIENT_CHARSET_UNKNOWN` of its first
+  statement. For a borrow that failed, its error with `sent: false`.
+- `to`, the id of the node the call moves to.
+- `info.attempt`, the number of the attempt about to start on `to`, counting the attempts
+  that asked a node: 2 for the first move, 3 for the second.
+- `info.fnRan`, `true` when `fn` ran on `from`, `false` when the borrow failed before `fn`.
+
+It is never called for the first attempt, nor when the call asks no other node: no node is
+left, `maxRetry` is reached, the signal aborted, or the error does not move the call, as
+with `retryNotReady: false`. The call then settles as it does without `onMove`. `onMove`
+cannot stop the move, and the call does not wait for a promise it returns. A throw in it, or
+the rejection of such a promise, is logged in one `warn` line, `onMove of withConnection
+threw or rejected, the call moves on: ...`, and the move goes on. When `onMove` aborts the
+signal of the call, the next node is not asked: the call rejects with the reason, as for an
+abort between two nodes. Any value of `onMove` other than a function, `undefined` or `null`
+rejects with the `TypeError` `withConnection: options.onMove must be a function` and `sent:
+false`, before any node.
+
 ### Errors of withConnection
 
 | Rejection | When |
@@ -551,7 +585,7 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |
 | The reason of the `signal`, as it is | The signal aborted, see below |
 | `Error` with `code: 'MDC_NO_NODE_AVAILABLE'` and `sent: false` | No node is valid |
-| `TypeError` with `sent: false` | `fn` is not a function, `signal` is not a signal, `timeout` is negative, `killOnAbort` is not a boolean (`withConnection: options.killOnAbort must be a boolean`), `killTimeout` is neither an integer from 1 to 10000 nor a function (`withConnection: options.killTimeout must be an integer from 1 to 10000 or a function`, also without `killOnAbort`), or `onKill` is not a function (`withConnection: options.onKill must be a function`). No node is asked |
+| `TypeError` with `sent: false` | `fn` is not a function, `signal` is not a signal, `timeout` is negative, `killOnAbort` is not a boolean (`withConnection: options.killOnAbort must be a boolean`), `killTimeout` is neither an integer from 1 to 10000 nor a function (`withConnection: options.killTimeout must be an integer from 1 to 10000 or a function`, also without `killOnAbort`), `onKill` is not a function (`withConnection: options.onKill must be a function`), or `onMove` is not a function (`withConnection: options.onMove must be a function`). No node is asked |
 
 A statement error that `fn` catches does not end the call: `fn` decides. `conn.query()` with
 values refuses before mysql2 gets the statement, with `sent: false`, in the cases `query()`

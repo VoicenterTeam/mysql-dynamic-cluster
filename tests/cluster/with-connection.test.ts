@@ -1538,6 +1538,285 @@ describe('the node loop', () => {
     });
 });
 
+// The onMove option: called once per move to another node, in the turn the loop decided it,
+// right before that node is asked
+describe('onMove', () => {
+    const THREW = 'onMove of withConnection threw or rejected, the call moves on: ';
+    const warnings = (warn: jest.SpyInstance) => warn.mock.calls
+        .map(([message]: unknown[]) => String(message))
+        .filter(message => message.includes('onMove'));
+    // Nodes with ids 1, 2 and 3, tried in that order, as twoNodes() builds them
+    const threeNodes = async () => {
+        const nodes = [await listen(1), await listen(9), await listen(20)];
+        const cluster: any = createPoolCluster({
+            clusterName: 'test',
+            hosts: nodes.map((node, index) => ({
+                host: '127.0.0.1', port: node.port, id: index + 1
+            })),
+            defaultPoolSettings: {
+                user: 'u', password: 'p', database: 'd', flags: [], connectionLimit: 1,
+                healthCheck: { interval: LONG, passive: false },
+                idleCheckInterval: LONG, queryTimeout: 2000, resetTimeout: 300
+            },
+            useClusterHashing: false,
+            logger: { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() }
+        } as any);
+        clusters.push(cluster);
+        await cluster.connect();
+        await cluster.ready;
+        return { cluster, nodes };
+    };
+    // what onMove sees of the call: how many times fn ran, and the logins and statements node
+    // 2 got since the call started
+    const watch = (n2: INode, fn: jest.Mock) => {
+        const logins = n2.logins();
+        const seen: number[][] = [];
+        const onMove = jest.fn(() => {
+            seen.push([fn.mock.calls.length, n2.logins() - logins, n2.app().length]);
+        });
+        return { onMove, seen };
+    };
+
+    it('fn ran and its first statement got 1047: called once before node 2 is asked, then fn ' +
+        'runs on node 2', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const fn = jest.fn(callAndRead);
+        const { onMove, seen } = watch(n2, fn);
+
+        expect(await cluster.withConnection(fn, { onMove })).toBe('out of 2');
+
+        expect(onMove).toHaveBeenCalledTimes(1);
+        const [[from, error, to, info]] = onMove.mock.calls as any[];
+        expect([from, error.errno, error.sent, error.nodeId, to])
+            .toEqual([1, 1047, true, 1, 2]);
+        expect(info).toEqual({ attempt: 2, fnRan: true });
+        // fn ran once, on node 1, and node 2 had no login and no statement of the call yet
+        expect(seen).toEqual([[1, 0, 0]]);
+        expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+    });
+
+    it('the first statement of fn held behind a failed read-back of the charset: the same, ' +
+        'with CLIENT_CHARSET_UNKNOWN', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CHARSET_READ, { replies: NOT_READY });
+        // leaves the connection dirty: the next call takes it while the read-back is out
+        await cluster.withConnection((conn: any) => conn.query(CALL));
+        const fn = jest.fn(async (conn: any) => {
+            const [row] = await conn.query(READ);
+            return [conn.nodeId, row.n1];
+        });
+        const { onMove, seen } = watch(n2, fn);
+
+        expect(await cluster.withConnection(fn, { onMove })).toEqual([2, 'NULL']);
+
+        expect(onMove).toHaveBeenCalledTimes(1);
+        const [[from, error, to, info]] = onMove.mock.calls as any[];
+        expect([from, error.code, error.sent, error.nodeId, to])
+            .toEqual([1, 'CLIENT_CHARSET_UNKNOWN', false, 1, 2]);
+        expect(info).toEqual({ attempt: 2, fnRan: true });
+        expect(seen).toEqual([[1, 0, 0]]);
+        expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+    });
+
+    it.each([
+        ['node 1 refuses the connection', (n1: INode) => n1.stop(), {}, 'code', 'ECONNREFUSED'],
+        ['the USE of node 1 got 1047', (n1: INode) => n1.on('USE `other`', { replies: NOT_READY }),
+            { database: OTHER }, 'errno', 1047]
+    ])('a borrow that failed before fn ran, as %s: fnRan false, fn runs once, on node 2',
+        async (_name, setUp, options, field, value) => {
+            const { cluster, n1, n2 } = await twoNodes();
+            setUp(n1);
+            const fn = jest.fn(callAndRead);
+            const { onMove, seen } = watch(n2, fn);
+
+            expect(await cluster.withConnection(fn, { ...options, onMove })).toBe('out of 2');
+
+            expect(onMove).toHaveBeenCalledTimes(1);
+            const [[from, error, to, info]] = onMove.mock.calls as any[];
+            expect([from, error[field], error.sent, error.nodeId, to])
+                .toEqual([1, value, false, 1, 2]);
+            expect(info).toEqual({ attempt: 2, fnRan: false });
+            expect(seen).toEqual([[0, 0, 0]]);
+            expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([2]);
+        });
+
+    it('three nodes, two moves: called twice, in order, with attempts 2 and 3', async () => {
+        const { cluster, nodes: [n1, n2] } = await threeNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        n2.stop();
+        const order: string[] = [];
+        const onMove = jest.fn((from: number, _error: unknown, to: number) => {
+            order.push(`move ${from} to ${to}`);
+        });
+        const fn = jest.fn(async (conn: any) => {
+            order.push(`fn on ${conn.nodeId}`);
+            await conn.query(CALL);
+            return conn.nodeId;
+        });
+
+        expect(await cluster.withConnection(fn, { maxRetry: 3, onMove })).toBe(3);
+
+        expect(order).toEqual(['fn on 1', 'move 1 to 2', 'move 2 to 3', 'fn on 3']);
+        const [first, second] = onMove.mock.calls as any[];
+        expect([first[1].errno, first[3]]).toEqual([1047, { attempt: 2, fnRan: true }]);
+        expect([second[1].code, second[1].nodeId, second[3]])
+            .toEqual(['ECONNREFUSED', 2, { attempt: 3, fnRan: false }]);
+    });
+
+    it('the moves run out: called for the move alone, with the error the call lists for node 1',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CALL, { replies: NOT_READY });
+            n2.on(CALL, { replies: NOT_READY });
+            const onMove = jest.fn();
+
+            const { error } = await settle(cluster.withConnection(callAndRead, { onMove }));
+
+            expect([error.errno, error.nodeId]).toEqual([1047, 2]);
+            expect(onMove).toHaveBeenCalledTimes(1);
+            const [[from, moved, to]] = onMove.mock.calls;
+            expect([from, to]).toEqual([1, 2]);
+            expect(moved).toBe(error.nodeErrors[0].error);
+        });
+
+    it.each([
+        ['fn resolved on node 1', () => undefined, {}, callAndRead],
+        ['maxRetry is 1', (n1: INode) => n1.on(CALL, { replies: NOT_READY }), { maxRetry: 1 },
+            callAndRead],
+        ['retryNotReady is false and the first statement got 1047',
+            (n1: INode) => n1.on(CALL, { replies: NOT_READY }), { retryNotReady: false },
+            callAndRead],
+        ['fn rejected with an error of its own', () => undefined, {}, async (conn: any) => {
+            await conn.query(CALL);
+            throw new Error('the app gave up');
+        }],
+        ['a later statement got 1047', (n1: INode) => n1.on(READ, { replies: NOT_READY }), {},
+            callAndRead]
+    ])('not called when %s', async (_name, setUp, options, fn) => {
+        const { cluster, n1, n2 } = await twoNodes();
+        setUp(n1);
+        const onMove = jest.fn();
+
+        await settle(cluster.withConnection(fn, { ...options, onMove }));
+
+        expect(onMove).not.toHaveBeenCalled();
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('not called with one node only', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        cluster.pools[1].status._isValid = false;
+        n1.on(CALL, { replies: NOT_READY });
+        const onMove = jest.fn();
+
+        const { error } = await settle(cluster.withConnection(callAndRead, { onMove }));
+
+        expect([error.errno, error.nodeId]).toEqual([1047, 1]);
+        expect(onMove).not.toHaveBeenCalled();
+        expect(n2.app()).toEqual([]);
+    });
+
+    it('not called when no node is left: node 2 is no longer valid when its turn comes',
+        async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CALL, { replies: NOT_READY });
+            const onMove = jest.fn();
+
+            const { error } = await settle(cluster.withConnection(async (conn: any) => {
+                cluster.pools[1].status._isValid = false;
+                return callAndRead(conn);
+            }, { onMove }));
+
+            expect([error.errno, error.nodeId]).toEqual([1047, 1]);
+            expect(onMove).not.toHaveBeenCalled();
+            expect([n2.logins(), n2.app()]).toEqual([0, []]);
+        });
+
+    // a microtask queued as the failure of node 1 is logged runs only once the turn ends: an
+    // onMove that waited for anything would see it ran
+    it.each([
+        ['fn ran', (n1: INode) => n1.on(CALL, { replies: NOT_READY })],
+        ['the borrow failed', (n1: INode) => n1.stop()]
+    ])('called in the turn the loop decided the move, when %s', async (_name, setUp) => {
+        const { cluster, n1 } = await twoNodes();
+        setUp(n1);
+        let turnEnded = false;
+        jest.spyOn(cluster._context.logger, 'error').mockImplementation((message: unknown) => {
+            if (!String(message).startsWith('withConnection failed in pool')) return;
+            queueMicrotask(() => { turnEnded = true; });
+        });
+        const seen: boolean[] = [];
+        const onMove = jest.fn(() => { seen.push(turnEnded); });
+
+        expect(await cluster.withConnection(callAndRead, { onMove })).toBe('out of 2');
+
+        expect(seen).toEqual([false]);
+    });
+
+    it.each([
+        ['throws', () => { throw new Error('onMove broke'); }],
+        ['returns a rejected promise', () => Promise.reject(new Error('onMove broke'))],
+        ['is an async function that throws', async () => { throw new Error('onMove broke'); }]
+    ])('that %s: the move goes on, one warn line, no unhandled rejection',
+        async (_name, body) => {
+            const { cluster, n1 } = await twoNodes();
+            n1.on(CALL, { replies: NOT_READY });
+            const warn = jest.spyOn(cluster._context.logger, 'warn');
+            const unhandled = jest.fn();
+            process.on('unhandledRejection', unhandled);
+            try {
+                const onMove = jest.fn(body);
+                const fn = jest.fn(callAndRead);
+
+                expect(await cluster.withConnection(fn, { onMove })).toBe('out of 2');
+                await until(() => warnings(warn).length > 0);
+                await new Promise(resolve => setImmediate(resolve));
+
+                expect(onMove).toHaveBeenCalledTimes(1);
+                expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+                expect(warnings(warn)).toEqual([THREW + 'onMove broke']);
+                expect(unhandled).not.toHaveBeenCalled();
+            } finally {
+                process.off('unhandledRejection', unhandled);
+            }
+        });
+
+    it('that aborts the signal: node 2 is never asked, the call rejects with the reason, ' +
+        'recorded once', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const controller = new AbortController();
+        const reason = new Error('the app moved on');
+        const fn = jest.fn(callAndRead);
+        const onMove = jest.fn(() => controller.abort(reason));
+        const logins = n2.logins();
+        const query = jest.spyOn(Metrics, 'recordQuery');
+        const operation = jest.spyOn(Metrics, 'recordOperation');
+
+        const { error } = await settle(cluster.withConnection(fn, {
+            signal: controller.signal, onMove
+        }));
+
+        expect(error).toBe(reason);
+        expect(Object.keys(reason)).toEqual([]);
+        expect(onMove).toHaveBeenCalledTimes(1);
+        expect(fn).toHaveBeenCalledTimes(1);
+        expect([n2.logins() - logins, n2.app()]).toEqual([0, []]);
+        expect(query.mock.calls.map(([, options]) => options.error)).toEqual([reason]);
+        // the attempt on node 1 alone
+        expect(operation).toHaveBeenCalledTimes(1);
+        expect(listeners(controller.signal)).toBe(0);
+    });
+
+    it('takes null as no onMove', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+
+        expect(await cluster.withConnection(callAndRead, { onMove: null })).toBe('out of 2');
+    });
+});
+
 describe('an error of a statement', () => {
     it('1644 of a SIGNAL: sent true, and the connection goes back after its reset', async () => {
         const { cluster, n1, n2 } = await twoNodes();
@@ -1866,7 +2145,13 @@ describe('refused before any node, with sent false', () => {
         ['a signal that is no AbortSignal', callAndRead, { signal: { aborted: false } },
             'withConnection: options.signal must be an AbortSignal'],
         ['a negative timeout', callAndRead, { timeout: -1 },
-            'withConnection: options.timeout must not be negative']
+            'withConnection: options.timeout must not be negative'],
+        ['an onMove that is a string', callAndRead, { onMove: 'yes' },
+            'withConnection: options.onMove must be a function'],
+        ['an onMove that is a number', callAndRead, { onMove: 1 },
+            'withConnection: options.onMove must be a function'],
+        ['an onMove that is an object', callAndRead, { onMove: {} },
+            'withConnection: options.onMove must be a function']
     ])('%s', async (_name, fn, options, message) => {
         const { cluster, n1 } = await twoNodes();
         const recorded = jest.spyOn(Metrics, 'recordQuery');

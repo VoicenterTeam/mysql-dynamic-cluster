@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`onMove` option of `withConnection()`.** It is called once per move to another node,
+  synchronously, right before that node is asked: `onMove(from, error, to, { attempt, fnRan
+  })`. `from` and `to` are node ids. `error` is what the attempt on `from` failed with, the
+  value the call would reject with had it stopped there. `attempt` is the number of the
+  attempt about to start, 2 for the first move. `fnRan` says whether `fn` ran on `from`: true
+  after a first statement that got 1047 or was held behind a failed read-back of the charset,
+  false after a borrow that failed before `fn`. It is not called for the first attempt, nor
+  when the call asks no other node. A throw in it, or the rejection of a promise it returns,
+  is logged in one `warn` line, and the move goes on. When it aborts the signal of the call,
+  the next node is not asked and the call rejects with the reason. Any other value than a
+  function, `null` or `undefined` rejects with the `TypeError` `withConnection:
+  options.onMove must be a function` and `sent: false`, before any node. The type of its
+  last argument is exported as `IMoveInfo`.
+
 ## 4.6.1 (2026-12-24)
 
 The same code as 4.6.1-rc.1, which vc-dal tested with its MySQL unit tests, its MySQL

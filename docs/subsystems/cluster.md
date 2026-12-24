@@ -1150,8 +1150,8 @@ The method has a node loop of its own. `query()` is untouched: the two share
    `query.duration` record: `fn` that is no function, a `signal` that is no
    signal (`_isAbortSignal`), a negative `timeout`, a `killOnAbort` that is
    no boolean and not `null` (#219), a `killTimeout` that is no integer from
-   1 to 10000, no function and not `null`, an `onKill` that is no function
-   and not `null`. An aborted signal rejects with its
+   1 to 10000, no function and not `null`, an `onKill` or an `onMove` that
+   is no function and not `null`. An aborted signal rejects with its
    reason. `maxRetry` defaults to `_errorRetryCount`.
 2. **Service and nodes**, as steps 3 to 5 of `query()`: the lookup of a
    `serviceName`, `_getActivePools(serviceId)`, `_maxRetryCount`. No Redis at
@@ -1174,7 +1174,22 @@ The method has a node loop of its own. `query()` is untouched: the two share
    `outcome.sent` back to `false`, as `query()` does. Then
    `mayTryNextNode(outcome.notReady, outcome, options)` reads the signal.
    The pool sets `notReady` only while `retryNotReady` is not `false`.
-   Anything else that `fn` settled with ends the loop.
+   Anything else that `fn` settled with ends the loop. A move keeps `left`:
+   the node id, the error the call would reject with, which is the last
+   entry of `errors`, and whether `outcome.ran` was set.
+   **`onMove`.** Since 4.7.0-rc.1. When the loop reaches the next node it
+   will ask, past the skips of nodes no longer valid and before `tried++`,
+   `_tellMove()` calls `onMove(left.nodeId, left.error, pool.id, { attempt:
+   tried + 1, fnRan })`, then `pool.withConnection()` follows. Nothing is
+   awaited between `mayTryNextNode()` and that call. With no node left, or
+   `tried` at the bound, the loop ends first and `onMove` is not called. A
+   throw in `onMove`, or the rejection of a promise it returns, is logged
+   once by `_optionFailed()` at `warn`, with the `nodeId` of the next node:
+   `onMove of withConnection threw or rejected, the call moves on: ...`.
+   When `signal.aborted` is true after `onMove`, the loop breaks before the
+   node is asked. The call then goes the way of an abort between two nodes:
+   `aborted` is unset, so `stopIfAborted()` records once and rejects with
+   the reason, and that node gets no attempt and no operation record.
 5. **Success.** The pin update of `_queryRequest`, written again here. A
    failed update is one `warn` line, and the call keeps its result. Then one
    `query.duration` record with source `pool`, and the value of `fn`.

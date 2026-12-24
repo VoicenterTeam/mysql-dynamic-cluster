@@ -265,7 +265,10 @@ export const lentTypes: [
         database?: string; serviceId?: number; serviceName?: string; killOnAbort?: boolean;
         // killTimeout as a function and onKill came with 4.6.0-rc.1
         killTimeout?: number | (() => number);
-        onKill?: (result: 'killed' | 'gone' | 'timed out' | 'failed', nodeId: number) => void
+        onKill?: (result: 'killed' | 'gone' | 'timed out' | 'failed', nodeId: number) => void;
+        // onMove came with 4.7.0-rc.1
+        onMove?: (from: number, error: unknown, to: number,
+            info: { attempt: number; fnRan: boolean }) => void
     }>,
     Same<ILentConnection['nodeId'], number>,
     Same<Cluster['withConnection'], <T>(
