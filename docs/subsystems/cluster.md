@@ -537,7 +537,8 @@ Only the `signal` option bounds the whole call.
 
 `withConnection()` decides its moves with the same function: before `fn` runs, an error of
 the borrow goes through these rows as it is. Once `fn` ran, only the 1047 of its first
-statement can move it, see [`withConnection()`](#withconnection).
+statement can move it, or a first statement held behind a failed read-back of the charset,
+see [`withConnection()`](#withconnection).
 
 A refused login is the same on every node: Galera replicates the accounts,
 and a lockout policy counts each new login. The list is not the one the
@@ -1166,10 +1167,14 @@ The method has a node loop of its own. `query()` is untouched: the two share
 4. **The move.** While `outcome.ran` is unset the borrow failed, and
    `mayTryNextNode(error, outcome, options)` decides as for `query()`. `sent:
    false` moves, a refused login and `MDC_PACKETS_OUT_OF_ORDER` do not. Once
-   `fn` ran, the only move is `outcome.notReady`, the 1047 of the first
-   statement with nothing else sent, and `mayTryNextNode(outcome.notReady,
-   outcome, options)` still reads `retryNotReady` and the signal. Anything
-   else that `fn` settled with ends the loop.
+   `fn` ran, the only move is `outcome.notReady`: the 1047 of the first
+   statement with nothing else sent, or since 4.6.1-rc.1 the
+   `CLIENT_CHARSET_UNKNOWN` of such a statement, which mysql2 held behind a
+   failed read-back of the charset. For that one the pool sets
+   `outcome.sent` back to `false`, as `query()` does. Then
+   `mayTryNextNode(outcome.notReady, outcome, options)` reads the signal.
+   The pool sets `notReady` only while `retryNotReady` is not `false`.
+   Anything else that `fn` settled with ends the loop.
 5. **Success.** The pin update of `_queryRequest`, written again here. A
    failed update is one `warn` line, and the call keeps its result. Then one
    `query.duration` record with source `pool`, and the value of `fn`.
@@ -1239,11 +1244,13 @@ itself at `debug`.
   closed connection too, `sent: false`, as the held statements do.
 - **A reply.** `_session.observe()`. An error gets `nodeId` and `sent: true`,
   or `sent: false` for `CLIENT_CHARSET_UNKNOWN`, which mysql2 never wrote (see
-  [step 8](#8-retry-loop)). `fn` ran, so that one does not move the call either. It
+  [step 8](#8-retry-loop)). It
   goes to `_status.realFailure(error, false)` through `failedOnNode()`, and
   rejects the statement. A 1047 of the first statement, with nothing else sent
   and `retryNotReady` not `false`, becomes `outcome.notReady` and closes the
-  connection. An error
+  connection. So does a `CLIENT_CHARSET_UNKNOWN` of that first statement,
+  read through `_heldBehindReadBack()`, which also sets `outcome.sent` back to
+  `false`. A held statement that was not the first one moves nothing. An error
   `isBroken()` reads as broken, fatal or `PROTOCOL_SEQUENCE_TIMEOUT`, closes it,
   fails the other statements out with `MDC_CONNECTION_CLOSED` and `sent: true`,
   and drops it at once. After `CLIENT_CHARSET_UNKNOWN` they get `sent: false`:

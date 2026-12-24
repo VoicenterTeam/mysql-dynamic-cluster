@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`withConnection()` runs `fn` again on the next node after a failed read-back of the
+  charset.** The release resets a dirty connection, and mysql2 then reads the charset back.
+  When the next call gets that connection, the first statement of `fn` waits behind the read.
+  If the read fails, as with the 1047 of a Galera node that left the primary component, the
+  statement fails with `CLIENT_CHARSET_UNKNOWN` and was never written. That statement is now
+  treated like a first statement that got 1047: when nothing else of `fn` was sent, `fn` runs
+  again from the start on the next node, within `maxRetry`, unless the signal aborted. The
+  probe before a `conn.query()` with values in its text counts as that first statement. With
+  `retryNotReady: false`, or when `fn` sent another statement, nothing changes: the error goes
+  to `fn`, and the call moves nowhere. Write `fn` so that it can run twice.
+
 ## 4.6.0 (2026-12-23)
 
 The same code as 4.6.0-rc.1, which vc-dal tested with its whole test suite, its MySQL

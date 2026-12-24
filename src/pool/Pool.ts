@@ -1291,12 +1291,13 @@ export class Pool {
      * session is dirty, so the release resets it. An error that leaves the connection unusable,
      * a timeout or packets out of order destroy it at once, and a 1047 destroys it at the
      * release. Rejects with the error of the borrow, `sent: false`, with what fn rejected with,
-     * as it is, or with the 1047 of the first statement of fn under retryNotReady. An abort
-     * while fn runs settles at once with the reason: the connection is destroyed, and the
-     * statements out reject with the reason. With killOnAbort and a statement or the probe out
-     * then, the attempt rejects with the reason only once the KILL QUERY for its thread is
-     * over, step 'kill', and `kill` of the outcome tells how it ended (#219). One operation
-     * record per attempt
+     * as it is, or under retryNotReady with the 1047 of the first statement of fn, or with
+     * the error of a first statement that waited behind a read-back of the charset that
+     * failed, `sent: false`. An abort while fn runs settles at once with the reason: the
+     * connection is destroyed, and the statements out reject with the reason. With killOnAbort
+     * and a statement or the probe out then, the attempt rejects with the reason only once the
+     * KILL QUERY for its thread is over, step 'kill', and `kill` of the outcome tells how it
+     * ended (#219). One operation record per attempt
      * @param options the options of the call, see IWithConnectionOptions
      * @param outcome filled with how far the attempt got, see ILentOutcome
      * @param format writes the values of a query() of fn into its text, as query() of the
@@ -1401,23 +1402,29 @@ export class Pool {
 
                 // A command on the connection failed on the server or on the way. Passive
                 // health hears of it. The first one with nothing of fn sent before it answered
-                // 1047: the attempt moves on, and the connection takes no more. One that left
-                // the connection unusable fails the others out and destroys it
+                // 1047, or waited behind a read-back of the charset that failed and so was
+                // never written: the attempt moves on, and the connection takes no more. One
+                // that left the connection unusable fails the others out and destroys it
                 const failedOnNode = (error: mysql.QueryError, first: boolean, sent: boolean) => {
                     Pool._onNode(error, this.id, sent);
                     this._status.realFailure(error, false);
-                    if (first && error.errno === NOT_READY && options.retryNotReady !== false) {
+                    const heldBack = Pool._heldBehindReadBack(error);
+                    if (first && options.retryNotReady !== false &&
+                        (error.errno === NOT_READY || heldBack)) {
                         outcome.notReady = error;
-                        closed ??= () => this._lentClosed('the node answered the first ' +
-                            'statement with 1047, not ready', false);
+                        // nothing of fn reached the server, as for query()
+                        if (heldBack) outcome.sent = false;
+                        closed ??= () => this._lentClosed(heldBack
+                            ? 'the first statement waited behind a read-back of the charset ' +
+                                'that failed, and was never sent'
+                            : 'the node answered the first statement with 1047, not ready', false);
                     }
                     if (isBroken(error)) {
                         closed ??= () => this._lentClosed('the connection was destroyed', false);
                         // After CLIENT_CHARSET_UNKNOWN none of the statements out was written,
                         // see CHARSET_UNKNOWN. They get this error, not the one mysql2 hands
                         // to each, so nothing written on that one reaches them
-                        const written = !Pool._heldBehindReadBack(error);
-                        failOut(this._lentClosed('the connection was destroyed', written));
+                        failOut(this._lentClosed('the connection was destroyed', !heldBack));
                         dropSafely();
                     }
                 };

@@ -495,7 +495,7 @@ one, and a `USE` when it is on another database. Since 4.3.1-rc.5 (#202) the bor
 probe of the session: a `conn.query()` with values in its text sends one first while the
 `sql_mode` or the charset is unknown, see [Errors of withConnection](#errors-of-withconnection).
 
-The call moves to the next node in two cases only:
+The call moves to the next node in three cases only:
 
 | What happened | Next node |
 | --- | --- |
@@ -506,14 +506,18 @@ The call moves to the next node in two cases only:
 | `fn` sent anything else, or a later statement got 1047 | no |
 | `fn` threw or rejected with an error of its own | no |
 | A statement refused before it was sent, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
-| A statement mysql2 held behind its read-back of the charset, when that read failed: `CLIENT_CHARSET_UNKNOWN` | no, although that statement has `sent: false`: `fn` ran |
+| A statement mysql2 held behind its read-back of the charset, when that read failed: `CLIENT_CHARSET_UNKNOWN`, `sent: false` | yes, as for 1047: when it was the first statement of `fn`, nothing else of `fn` was sent, and `retryNotReady` is not `false`. The probe a `conn.query()` with values in its text sends first counts as that statement. Otherwise no: `fn` ran. Since 4.6.1-rc.1; before, never |
 | The signal aborted | no |
 
 A 1047 means the node did not run the statement, so `fn` can run again on another node.
-After that 1047, `conn` takes no more statements: each later one rejects with
-`MDC_CONNECTION_CLOSED`. Once `fn` settled, the call goes on to the next node whatever `fn`
-settled with, also when it caught the 1047 and resolved. Write `fn` so that it can run twice
-from the start. With `retryNotReady: false` the call never moves after `fn` ran.
+A first statement held behind a failed read-back of the charset never reached the node
+either. The release resets a dirty connection and mysql2 then reads the charset back, so
+the next call can get the connection while that read is out. A node that left the primary
+component answers the read with 1047. After either error, `conn` takes no more statements:
+each later one rejects with `MDC_CONNECTION_CLOSED`. Once `fn` settled, the call goes on to
+the next node whatever `fn` settled with, also when it caught the error and resolved. Write
+`fn` so that it can run twice from the start. With `retryNotReady: false` the call never
+moves after `fn` ran.
 
 A Galera node outside the primary component answers `USE` with 1047 too, and answered the `DO 0` that earlier releases sent, as
 measured on the rig of [testing.md](testing.md#the-galera-rig). When the borrow sends a
@@ -541,7 +545,7 @@ When the moves run out, the call rejects with the error of the node tried last, 
 | The error of a statement, as mysql2 made it, with `nodeId` and `sent: true` | `fn` rethrew it. Also the 1047 of the first statement when no node is left |
 | The error of the probe before a `conn.query()` with values in its text, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of that query: the probe failed, such as with 1047, a lost connection or a timeout, and the query was not sent. Also that 1047 when no node is left. `sent: false` speaks of that query alone: statements of `fn` before it may have run, a `SELECT` of a function that writes too |
 | An error of the package with `sent: false` and `nodeId` | `fn` rethrew the refusal of a statement before mysql2 got it: `MDC_QUOTED_PLACEHOLDER`, `MDC_UNSAFE_COMMENT_VALUE`, `MDC_UNSAFE_SQL_MODE`, `MDC_UNSAFE_CHARSET`, `MDC_CONNECTION_CLOSED`, or the `TypeError` of `execute()` for values it refuses. Also a `TypeError` mysql2 throws at the send, before it wrote anything |
-| `CLIENT_CHARSET_UNKNOWN`, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of a statement mysql2 never wrote. Since mysql2 3.26.2 it reads the charset back after a reset or a `SET NAMES` and holds the next statement behind that read. When the read fails, such as with 1047, it fails the held statement and closes the connection. Other statements of `fn` held behind the same read reject with `MDC_CONNECTION_CLOSED` and `sent: false` |
+| `CLIENT_CHARSET_UNKNOWN`, as mysql2 made it, with `nodeId` and `sent: false` | `fn` rethrew the error of a statement mysql2 never wrote. Since mysql2 3.26.2 it reads the charset back after a reset or a `SET NAMES` and holds the next statement behind that read. When the read fails, such as with 1047, it fails the held statement and closes the connection. Other statements of `fn` held behind the same read reject with `MDC_CONNECTION_CLOSED` and `sent: false`. Also that error of the first statement of `fn` when no node is left, see [Which node](#which-node-of-withconnection) |
 | `MDC_PACKETS_OUT_OF_ORDER`, with `expected`, `received`, `nodeId` and `sent: true` | The reply of a statement came with a wrong sequence number, see [Packets out of order](#packets-out-of-order) |
 | What `fn` threw or rejected with, as it is | `fn` failed with an error of its own. Nothing is written on it: no `nodeId`, `sent` or `nodeErrors`. The same for what the `toSqlString()` of a value threw while `conn.query()` wrote it, which `fn` rethrew |
 | The error of the borrow, with `nodeId` and `sent: false` | No node was left after the borrow failed, or it was a refused login |

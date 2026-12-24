@@ -868,6 +868,107 @@ describe('a read-back of the charset that fails', () => {
         expect(n1.app()).toEqual([NAMES_GBK, CHARSET_READ]);
         expect(n2.app()).toEqual([]);
     });
+
+    // The release resets a dirty connection, and mysql2 then reads the charset back. The next
+    // call takes the connection while that read is out, so the first statement of fn waits
+    // behind it. Nothing of fn was written: under retryNotReady fn runs again on the next
+    // node, as after a 1047 on its first statement
+    describe('after the reset of the release', () => {
+        // leaves the connection dirty. The call settles before its reset is answered
+        const dirty = (cluster: any) => cluster.withConnection((conn: any) => conn.query(CALL));
+        const VALUES_IN = "INSERT INTO t VALUES ('v')";
+
+        it('the first statement of fn behind it: fn runs again on node 2', async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CHARSET_READ, { replies: NOT_READY });
+            await dirty(cluster);
+            const operation = jest.spyOn(Metrics, 'recordOperation');
+            const fn = jest.fn(async (conn: any) => {
+                const [row] = await conn.query(READ);
+                return [conn.nodeId, row.n1];
+            });
+
+            expect(await cluster.withConnection(fn)).toEqual([2, 'NULL']);
+
+            expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+            expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
+            expect(n2.app().slice(0, 1)).toEqual([READ]);
+            const [failed, passed] = operation.mock.calls.map(([, options]) => options.error);
+            expect([failed.code, failed.sent, failed.nodeId])
+                .toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+            expect(passed).toBeUndefined();
+            expect(operation).toHaveBeenCalledTimes(2);
+        });
+
+        it('with retryNotReady false the error goes to fn, and no other node is tried',
+            async () => {
+                const { cluster, n1, n2 } = await twoNodes();
+                n1.on(CHARSET_READ, { replies: NOT_READY });
+                await dirty(cluster);
+                const fn = jest.fn(async (conn: any) => conn.query(READ));
+
+                const options = { retryNotReady: false };
+
+                const { error } = await settle(cluster.withConnection(fn, options));
+
+                expect([error.code, error.sent, error.nodeId])
+                    .toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+                expect(fn).toHaveBeenCalledTimes(1);
+                expect([n2.logins(), n2.app()]).toEqual([0, []]);
+                expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
+            });
+
+        it('two statements of fn behind it: fn runs once, no other node', async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CHARSET_READ, { replies: NOT_READY });
+            await dirty(cluster);
+            let second: any;
+            const fn = jest.fn(async (conn: any) => {
+                const [called, read] = await Promise.allSettled([
+                    conn.query(CALL), conn.query(READ)
+                ]);
+                second = (read as PromiseRejectedResult).reason;
+                throw (called as PromiseRejectedResult).reason;
+            });
+
+            const { error } = await settle(cluster.withConnection(fn));
+
+            expect([error.code, error.sent, error.nodeId])
+                .toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+            expect(error.nodeErrors).toEqual([]);
+            expect([second.code, second.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
+            expect(fn).toHaveBeenCalledTimes(1);
+            expect([n2.logins(), n2.app()]).toEqual([0, []]);
+            expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
+        });
+
+        it('a query with values in its text first: its probe waits behind it, and fn runs ' +
+            'again on node 2', async () => {
+            const { cluster, n1, n2 } = await twoNodes();
+            n1.on(CHARSET_READ, { replies: NOT_READY });
+            await dirty(cluster);
+            const seen: any[] = [];
+            const fn = jest.fn(async (conn: any) => {
+                const [inserted, called] = await Promise.allSettled([
+                    conn.query('INSERT INTO t VALUES (?)', ['v']), conn.query(CALL)
+                ]);
+                if (inserted.status === 'fulfilled') return conn.nodeId;
+                seen.push(inserted.reason, (called as PromiseRejectedResult).reason);
+                throw inserted.reason;
+            });
+
+            expect(await cluster.withConnection(fn)).toBe(2);
+
+            expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+            const [probed, held] = seen;
+            expect([probed.code, probed.sent, probed.nodeId])
+                .toEqual(['CLIENT_CHARSET_UNKNOWN', false, 1]);
+            expect([held.code, held.sent]).toEqual(['MDC_CONNECTION_CLOSED', false]);
+            expect(held.message).toContain('read-back of the charset');
+            expect(n1.app()).toEqual([CALL, 'reset', CHARSET_READ]);
+            expect(n2.app().slice(0, 3)).toEqual([PROBE, VALUES_IN, CALL]);
+        });
+    });
 });
 
 describe('the round trips of a call (#202)', () => {

@@ -211,7 +211,9 @@ export interface ILentOutcome extends IQueryOutcome {
     // fn was called: the borrow passed
     ran?: boolean,
     // The 1047 the first statement of fn got while nothing else was sent, under retryNotReady.
-    // The call rejects with it, and fn may run again on the next node
+    // Or the CLIENT_CHARSET_UNKNOWN of such a statement that waited behind a read-back of the
+    // charset that failed: `sent` is then false. The call rejects with it, and fn may run
+    // again on the next node
     notReady?: unknown,
     // the call rejects with what fn threw or rejected with itself, not with an error of a
     // statement: nothing is written on it

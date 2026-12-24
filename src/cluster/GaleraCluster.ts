@@ -1453,9 +1453,10 @@ export class GaleraCluster {
      * procedure's OUT parameter can be read with a SELECT after its CALL. The node is chosen as
      * for query(), and the node loop is its own: a node is left for the next one only when its
      * borrow failed before anything was sent, other than a refused login, or when the first
-     * statement of fn got 1047 under retryNotReady. fn then runs again from the start. Never
-     * after fn sent anything else, threw, or sent a statement mysql2 refused. See
-     * docs/node-api.md
+     * statement of fn got 1047 under retryNotReady, or under retryNotReady was never written
+     * as it waited behind a read-back of the charset that failed. fn then runs again from
+     * the start. Never after fn sent anything else, threw, or sent a statement mysql2
+     * refused. See docs/node-api.md
      * @param fn gets the connection, see ILentConnection. The call settles with what it
      * settles with
      * @param options signal, retryNotReady, maxRetry, timeout per statement, database, the
@@ -1583,8 +1584,9 @@ export class GaleraCluster {
                     this._logger.error(`withConnection failed in pool ${pool.name}: ` +
                         GaleraCluster._failureText(e));
                 }
-                // Once fn ran, only the 1047 of its first statement can let it run again on
-                // the next node. Before, the error of the borrow decides, as for query()
+                // Once fn ran, only the 1047 of its first statement, or that statement held
+                // behind a read-back of the charset that failed, can let it run again on the
+                // next node. Before, the error of the borrow decides, as for query()
                 if (outcome.ran && outcome.notReady === undefined) break;
                 const decides = outcome.ran ? outcome.notReady : e;
                 if (!mayTryNextNode(decides, outcome, options)) break;
