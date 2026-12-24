@@ -1168,7 +1168,7 @@ The method has a node loop of its own. `query()` is untouched: the two share
    `mayTryNextNode(error, outcome, options)` decides as for `query()`. `sent:
    false` moves, a refused login and `MDC_PACKETS_OUT_OF_ORDER` do not. Once
    `fn` ran, the only move is `outcome.notReady`: the 1047 of the first
-   statement with nothing else sent, or since 4.6.1-rc.1 the
+   statement with nothing else sent, or since 4.6.1 the
    `CLIENT_CHARSET_UNKNOWN` of such a statement, which mysql2 held behind a
    failed read-back of the charset. For that one the pool sets
    `outcome.sent` back to `false`, as `query()` does. Then

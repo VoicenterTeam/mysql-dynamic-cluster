@@ -506,7 +506,7 @@ The call moves to the next node in three cases only:
 | `fn` sent anything else, or a later statement got 1047 | no |
 | `fn` threw or rejected with an error of its own | no |
 | A statement refused before it was sent, such as `execute()` with `undefined` in its values | no, although that statement has `sent: false`: `fn` ran |
-| A statement mysql2 held behind its read-back of the charset, when that read failed: `CLIENT_CHARSET_UNKNOWN`, `sent: false` | yes, as for 1047: when it was the first statement of `fn`, nothing else of `fn` was sent, and `retryNotReady` is not `false`. The probe a `conn.query()` with values in its text sends first counts as that statement. Otherwise no: `fn` ran. Since 4.6.1-rc.1; before, never |
+| A statement mysql2 held behind its read-back of the charset, when that read failed: `CLIENT_CHARSET_UNKNOWN`, `sent: false` | yes, as for 1047: when it was the first statement of `fn`, nothing else of `fn` was sent, and `retryNotReady` is not `false`. The probe a `conn.query()` with values in its text sends first counts as that statement. Otherwise no: `fn` ran. Since 4.6.1; before, never |
 | The signal aborted | no |
 
 A 1047 means the node did not run the statement, so `fn` can run again on another node.

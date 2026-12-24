@@ -1,6 +1,9 @@
 # Changelog
 
-## 4.6.1-rc.1 (2026-12-24)
+## 4.6.1 (2026-12-24)
+
+The same code as 4.6.1-rc.1, which vc-dal tested with its MySQL unit tests, its MySQL
+contract suite and its three-node Galera contract suite, all green.
 
 ### Changed
 
