@@ -1,6 +1,10 @@
 # Changelog
 
-## 4.7.0-rc.1 (2026-12-24)
+## 4.7.0 (2026-12-24)
+
+The same code as 4.7.0-rc.1, which vc-dal tested with its unit tests, its MySQL contract
+suite and its three-node Galera contract suite, all green, and with a build that drops its own
+retry rule and relies on `onMove` alone.
 
 ### Added
 

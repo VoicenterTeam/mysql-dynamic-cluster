@@ -485,7 +485,7 @@ another, and one sent while another is out waits behind it, inside its own time 
 | `killOnAbort` | `false` | With a `signal` only. An abort while a statement of `fn` is out also stops it on the server, see [The signal](#the-signal-of-withconnection). `null` counts as `false`. Since 4.5.0 (#219). |
 | `killTimeout` | the `timeout`, at most 10000 | The ms the kill of `killOnAbort` may take, its login included. An integer from 1 to 10000, both ends valid. It replaces the bound that comes from `timeout`, so a call with `timeout: 0` can keep a kill that hangs short. Used only when a kill is sent. `null` counts as left out. Since 4.5.0. Or a function, called once with no argument as the kill is about to be sent, so it can return the time the call has left then. An integer from 1 to 10000 is the bound. When it throws or returns anything else, the kill gets the bound of `timeout`, at most 10000, and the pool logs one `warn` line. Not called when no kill is sent. The function since 4.6.0. |
 | `onKill` | none | Called once when the kill of `killOnAbort` ended, with its `KillResult` and the node id, before the call rejects, see [The signal](#the-signal-of-withconnection). `null` counts as none. Since 4.6.0. |
-| `onMove` | none | Called once per move to another node, right before that node is asked, with the node left, its error, the next node and `{ attempt, fnRan }`, see [Which node](#which-node-of-withconnection). `null` counts as none. Since 4.7.0-rc.1. |
+| `onMove` | none | Called once per move to another node, right before that node is asked, with the node left, its error, the next node and `{ attempt, fnRan }`, see [Which node](#which-node-of-withconnection). `null` counts as none. Since 4.7.0. |
 
 There is no `onTiming`, `onStep` or `redis` option. Nothing of `withConnection()` is cached.
 
@@ -547,7 +547,7 @@ tables, prepared statements, locks, open transaction or session variables of it.
 manual says the same of a reconnect. `fn` starts from the top, so it sets again what it
 needs.
 
-`onMove(from, error, to, info)` tells the app of each move, since 4.7.0-rc.1. The loop
+`onMove(from, error, to, info)` tells the app of each move, since 4.7.0. The loop
 calls it once per move, synchronously, after it decided to move and picked the next node it
 will really ask, past the nodes no longer valid. That is right before the borrow asks that
 node for a connection: nothing of the next attempt has reached it yet.

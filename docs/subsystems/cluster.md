@@ -1177,7 +1177,7 @@ The method has a node loop of its own. `query()` is untouched: the two share
    Anything else that `fn` settled with ends the loop. A move keeps `left`:
    the node id, the error the call would reject with, which is the last
    entry of `errors`, and whether `outcome.ran` was set.
-   **`onMove`.** Since 4.7.0-rc.1. When the loop reaches the next node it
+   **`onMove`.** Since 4.7.0. When the loop reaches the next node it
    will ask, past the skips of nodes no longer valid and before `tried++`,
    `_tellMove()` calls `onMove(left.nodeId, left.error, pool.id, { attempt:
    tried + 1, fnRan })`, then `pool.withConnection()` follows. Nothing is
