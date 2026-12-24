@@ -148,11 +148,14 @@ const listen = async (): Promise<INode> => {
 };
 
 // Poll until `done` says yes, about 5 s at most
+// done() is asked once per turn and not again once it said yes: some rows pass one that starts
+// work, which must not start twice and run on past the end of the row
 const until = async (done: () => boolean, what: string): Promise<void> => {
-    for (let turn = 0; turn < 500 && !done(); turn++) {
-        await new Promise(resolve => setTimeout(resolve, 10));
+    for (let turn = 0; turn <= 500; turn++) {
+        if (done()) return;
+        if (turn < 500) await new Promise(resolve => setTimeout(resolve, 10));
     }
-    if (!done()) throw new Error('gave up waiting for ' + what);
+    throw new Error('gave up waiting for ' + what);
 };
 
 // Two turns of the event loop. Node reports a rejection left unhandled before they end: Jest
