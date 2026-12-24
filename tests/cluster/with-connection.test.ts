@@ -1809,6 +1809,84 @@ describe('onMove', () => {
         expect(listeners(controller.signal)).toBe(0);
     });
 
+    it('node 2 between from and to is no longer valid when its turn comes: called once with ' +
+        'node 3, attempt 2, node 2 never asked', async () => {
+        const { cluster, nodes: [n1, n2, n3] } = await threeNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const onMove = jest.fn();
+        const fn = jest.fn(async (conn: any) => {
+            cluster.pools[1].status._isValid = false;
+            await conn.query(CALL);
+            return conn.nodeId;
+        });
+
+        expect(await cluster.withConnection(fn, { maxRetry: 3, onMove })).toBe(3);
+
+        expect(onMove).toHaveBeenCalledTimes(1);
+        const [[from, error, to, info]] = onMove.mock.calls as any[];
+        expect([from, error.errno, to]).toEqual([1, 1047, 3]);
+        expect(info).toEqual({ attempt: 2, fnRan: true });
+        expect([n2.logins(), n2.app()]).toEqual([0, []]);
+        expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 3]);
+        expect(n3.app()).toContain(CALL);
+    });
+
+    it('that returns a value whose then getter throws: the move goes on, one warn line, no ' +
+        'unhandled rejection', async () => {
+        const { cluster, n1 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const warn = jest.spyOn(cluster._context.logger, 'warn');
+        const unhandled = jest.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+            const onMove = jest.fn(() => ({ get then(): never { throw new Error('x'); } }));
+            const fn = jest.fn(callAndRead);
+
+            expect(await cluster.withConnection(fn, { onMove })).toBe('out of 2');
+            await new Promise(resolve => setImmediate(resolve));
+
+            expect(onMove).toHaveBeenCalledTimes(1);
+            expect(fn.mock.calls.map(([conn]) => conn.nodeId)).toEqual([1, 2]);
+            expect(warnings(warn)).toEqual([THREW + 'x']);
+            expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+            process.off('unhandledRejection', unhandled);
+        }
+    });
+
+    it('not called when node 1 refused the login, an errno the rule never moves on', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.refuseLogins();
+        const onMove = jest.fn();
+
+        const { error } = await settle(cluster.withConnection(callAndRead, { onMove }));
+
+        expect([error.errno, error.nodeId, error.sent]).toEqual([1045, 1, false]);
+        expect(onMove).not.toHaveBeenCalled();
+        expect([n2.logins(), n2.app()]).toEqual([0, []]);
+    });
+
+    it('not called when the signal aborted while the attempt on node 1 was out and node 1 ' +
+        'failed after that', async () => {
+        const { cluster, n1, n2 } = await twoNodes();
+        n1.on(CALL, { replies: NOT_READY });
+        const controller = new AbortController();
+        const reason = new Error('the app moved on');
+        const onMove = jest.fn();
+
+        const { error } = await settle(cluster.withConnection(async (conn: any) => {
+            const pending = conn.query(CALL).catch((e: unknown) => e);
+            controller.abort(reason);
+            await pending;
+            return 'late';
+        }, { signal: controller.signal, onMove }));
+
+        expect(error).toBe(reason);
+        expect(onMove).not.toHaveBeenCalled();
+        expect([n2.logins(), n2.app()]).toEqual([0, []]);
+        expect(listeners(controller.signal)).toBe(0);
+    });
+
     it('takes null as no onMove', async () => {
         const { cluster, n1 } = await twoNodes();
         n1.on(CALL, { replies: NOT_READY });
